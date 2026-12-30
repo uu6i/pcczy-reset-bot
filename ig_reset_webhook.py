@@ -1,5 +1,6 @@
 """
 Flask webhook entrypoint for Render deployment.
+Lazy initialization inside first webhook request.
 """
 
 import asyncio
@@ -8,7 +9,6 @@ import os
 import sys
 import threading
 import time
-import traceback
 
 import requests
 from flask import Flask, jsonify, request
@@ -26,14 +26,13 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 app = Flask(__name__)
 
-# Global state
+# Global state - initialized lazily
 _application = None
 _loop = None
 _loop_thread = None
+_init_lock = threading.Lock()
+_init_done = False
 _init_error = None
-_loop_error = None
-_loop_crash_count = 0
-_init_done = threading.Event()
 
 
 def _ping_target():
@@ -72,74 +71,72 @@ def start_ping_thread():
 async def _keepalive():
     while True:
         await asyncio.sleep(60)
-        logging.debug("keepalive tick")
 
 
-def _bg_worker():
-    """Background thread that owns the asyncio loop and bot lifecycle."""
-    global _application, _loop, _loop_error, _init_error, _loop_crash_count
-    while True:
+def _initialize_bot():
+    """Initialize bot and event loop. Called once with lock held."""
+    global _application, _loop, _loop_thread, _init_done, _init_error
+    
+    try:
+        logging.info("Lazy init: loading state...")
+        botmod.load_store()
         try:
-            logging.info("Worker: starting new loop iteration")
-            logging.info("Worker: loading state...")
-            botmod.load_store()
-            try:
-                botmod.start_monitor_scheduler()
-            except Exception:
-                logging.exception("Monitor scheduler failed")
-            
-            application = botmod.build_application(webhook=True)
-            
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            _loop = loop
-            
-            logging.info("Worker: initializing bot...")
-            loop.run_until_complete(application.initialize())
-            loop.run_until_complete(application.start())
-            
-            loop.create_task(_keepalive())
-            
-            _application = application
-            _init_done.set()
-            logging.info("Worker: bot ready, entering run_forever")
-            
+            botmod.start_monitor_scheduler()
+        except Exception:
+            logging.exception("Monitor scheduler failed")
+        
+        application = botmod.build_application(webhook=True)
+        
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        _loop = loop
+        
+        logging.info("Lazy init: initializing bot...")
+        loop.run_until_complete(application.initialize())
+        loop.run_until_complete(application.start())
+        
+        loop.create_task(_keepalive())
+        
+        _application = application
+        
+        # Run event loop in background thread
+        def run_loop():
             loop.run_forever()
-            logging.warning("Worker: run_forever exited normally")
-            
-        except BaseException as exc:
-            _loop_error = exc
-            _init_error = exc
-            _loop_crash_count += 1
-            logging.exception("Worker CRASHED (count: %d)", _loop_crash_count)
-            traceback.print_exc()
-        finally:
-            _init_done.clear()
-            if _loop:
-                try:
-                    _loop.stop()
-                    _loop.close()
-                except Exception:
-                    pass
-            _loop = None
-            logging.info("Worker: restarting in 3 seconds...")
-            time.sleep(3)
-
-
-# Start background worker thread
-_loop_thread = threading.Thread(target=_bg_worker, daemon=True, name="tg-bot-worker")
-_loop_thread.start()
-
-# Start ping thread
-start_ping_thread()
+        
+        _loop_thread = threading.Thread(target=run_loop, daemon=True, name="tg-event-loop")
+        _loop_thread.start()
+        
+        _init_done = True
+        _init_error = None
+        logging.info("Lazy init: COMPLETE")
+        
+    except Exception as exc:
+        _init_error = exc
+        logging.exception("Lazy init FAILED")
+        raise
 
 
 def ensure_application():
-    if not _init_done.wait(timeout=30):
-        if _loop_error:
-            raise _loop_error
-        raise RuntimeError("Timed out waiting for bot initialization")
-    return _application, _loop
+    """Ensure bot is initialized, initializing lazily on first call."""
+    global _init_done
+    
+    if _init_done:
+        return _application, _loop
+    
+    with _init_lock:
+        if _init_done:
+            return _application, _loop
+        
+        if _init_error:
+            raise _init_error
+        
+        # Initialize now
+        _initialize_bot()
+        return _application, _loop
+
+
+# Start ping thread immediately
+start_ping_thread()
 
 
 @app.route("/health", methods=["GET"])
@@ -150,8 +147,8 @@ def health():
 @app.route("/ready", methods=["GET"])
 def ready():
     return jsonify({
-        "ok": _init_done.is_set(),
-        "initialized": _application is not None,
+        "ok": _init_done,
+        "initialized": _init_done,
     })
 
 
@@ -159,11 +156,9 @@ def ready():
 def debug():
     return jsonify({
         "ok": True,
-        "worker_alive": _loop_thread.is_alive(),
-        "init_done": _init_done.is_set(),
-        "app_ready": _application is not None,
-        "loop_error": str(_loop_error) if _loop_error else None,
-        "crash_count": _loop_crash_count,
+        "initialized": _init_done,
+        "error": str(_init_error) if _init_error else None,
+        "loop_thread_alive": _loop_thread.is_alive() if _loop_thread else False,
     })
 
 
@@ -189,6 +184,6 @@ def webhook(secret):
 
 
 if __name__ == "__main__":
-    _init_done.wait(timeout=30)
+    # For local testing
     port = int(os.environ.get("PORT", "8080"))
     app.run(host="0.0.0.0", port=port)
