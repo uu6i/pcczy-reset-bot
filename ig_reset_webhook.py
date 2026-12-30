@@ -8,6 +8,7 @@ import os
 import sys
 import threading
 import time
+import traceback
 
 import requests
 from flask import Flask, jsonify, request
@@ -31,6 +32,7 @@ _loop = None
 _loop_thread = None
 _init_error = None
 _loop_error = None
+_loop_crash_count = 0
 _init_done = threading.Event()
 
 
@@ -70,51 +72,58 @@ def start_ping_thread():
 async def _keepalive():
     while True:
         await asyncio.sleep(60)
+        logging.debug("keepalive tick")
 
 
 def _bg_worker():
     """Background thread that owns the asyncio loop and bot lifecycle."""
-    global _application, _loop, _loop_error, _init_error
-    try:
-        logging.info("Background worker: loading state...")
-        botmod.load_store()
+    global _application, _loop, _loop_error, _init_error, _loop_crash_count
+    while True:
         try:
-            botmod.start_monitor_scheduler()
-        except Exception:
-            logging.exception("Monitor scheduler failed")
-        
-        application = botmod.build_application(webhook=True)
-        
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        _loop = loop
-        
-        logging.info("Background worker: initializing bot...")
-        loop.run_until_complete(application.initialize())
-        loop.run_until_complete(application.start())
-        
-        loop.create_task(_keepalive())
-        
-        _application = application
-        _init_done.set()
-        logging.info("Background worker: bot ready, entering run_forever")
-        
-        loop.run_forever()
-        logging.warning("Background worker: run_forever exited")
-        
-    except BaseException as exc:
-        _loop_error = exc
-        _init_error = exc
-        logging.exception("Background worker CRASHED")
-    finally:
-        _init_done.clear()
-        if _loop:
+            logging.info("Worker: starting new loop iteration")
+            logging.info("Worker: loading state...")
+            botmod.load_store()
             try:
-                _loop.stop()
-                _loop.close()
+                botmod.start_monitor_scheduler()
             except Exception:
-                pass
-        _loop = None
+                logging.exception("Monitor scheduler failed")
+            
+            application = botmod.build_application(webhook=True)
+            
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            _loop = loop
+            
+            logging.info("Worker: initializing bot...")
+            loop.run_until_complete(application.initialize())
+            loop.run_until_complete(application.start())
+            
+            loop.create_task(_keepalive())
+            
+            _application = application
+            _init_done.set()
+            logging.info("Worker: bot ready, entering run_forever")
+            
+            loop.run_forever()
+            logging.warning("Worker: run_forever exited normally")
+            
+        except BaseException as exc:
+            _loop_error = exc
+            _init_error = exc
+            _loop_crash_count += 1
+            logging.exception("Worker CRASHED (count: %d)", _loop_crash_count)
+            traceback.print_exc()
+        finally:
+            _init_done.clear()
+            if _loop:
+                try:
+                    _loop.stop()
+                    _loop.close()
+                except Exception:
+                    pass
+            _loop = None
+            logging.info("Worker: restarting in 3 seconds...")
+            time.sleep(3)
 
 
 # Start background worker thread
@@ -154,6 +163,7 @@ def debug():
         "init_done": _init_done.is_set(),
         "app_ready": _application is not None,
         "loop_error": str(_loop_error) if _loop_error else None,
+        "crash_count": _loop_crash_count,
     })
 
 
@@ -179,7 +189,6 @@ def webhook(secret):
 
 
 if __name__ == "__main__":
-    # For local testing: wait for init then run Flask
     _init_done.wait(timeout=30)
     port = int(os.environ.get("PORT", "8080"))
     app.run(host="0.0.0.0", port=port)
