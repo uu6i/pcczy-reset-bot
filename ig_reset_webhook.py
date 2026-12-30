@@ -22,6 +22,8 @@ app = Flask(__name__)
 _application = None
 _loop = None
 _init_lock = threading.Lock()
+_init_done = threading.Event()
+_init_error = None
 _ping_started = False
 _ping_lock = threading.Lock()
 
@@ -70,35 +72,90 @@ def start_ping_thread():
         logging.info("self-ping started url=%s interval=%ss", target, interval)
 
 
-def _ensure_application():
+def _initialize_application():
+    """Synchronously initialize the Telegram application. Called once at startup."""
+    global _application, _loop, _init_error
+    try:
+        logging.info("Starting Telegram application initialization...")
+        botmod.load_store()
+        logging.info("State loaded from GitHub/local")
+        try:
+            botmod.start_monitor_scheduler()
+            logging.info("Monitor scheduler started")
+        except Exception:
+            logging.exception("monitor scheduler failed to start")
+
+        application = botmod.build_application(webhook=True)
+        logging.info("Telegram application built")
+
+        loop = asyncio.new_event_loop()
+        thread = threading.Thread(target=loop.run_forever, daemon=True, name="tg-event-loop")
+        thread.start()
+        logging.info("Event loop thread started")
+
+        # Initialize and start the application with shorter timeout
+        future_init = asyncio.run_coroutine_threadsafe(application.initialize(), loop)
+        future_init.result(timeout=30)
+        logging.info("Telegram application initialized")
+
+        future_start = asyncio.run_coroutine_threadsafe(application.start(), loop)
+        future_start.result(timeout=30)
+        logging.info("Telegram application started")
+
+        _application = application
+        _loop = loop
+        logging.info("Telegram application initialization COMPLETE")
+    except Exception as exc:
+        _init_error = exc
+        logging.exception("Telegram application initialization FAILED")
+        raise
+    finally:
+        _init_done.set()
+
+
+def ensure_application():
+    """Get the initialized application, waiting for initialization if needed."""
     global _application, _loop
     if _application is not None:
         return _application, _loop
-    with _init_lock:
-        if _application is None:
-            botmod.load_store()
-            try:
-                botmod.start_monitor_scheduler()
-            except Exception:
-                logging.exception("monitor scheduler failed to start")
-            application = botmod.build_application(webhook=True)
-            loop = asyncio.new_event_loop()
-            thread = threading.Thread(target=loop.run_forever, daemon=True)
-            thread.start()
-            asyncio.run_coroutine_threadsafe(
-                application.initialize(), loop
-            ).result(timeout=60)
-            asyncio.run_coroutine_threadsafe(
-                application.start(), loop
-            ).result(timeout=60)
-            _application = application
-            _loop = loop
+
+    # Wait for background initialization to complete (with timeout)
+    if not _init_done.wait(timeout=60):
+        logging.error("Initialization timed out after 60s")
+        if _init_error:
+            raise _init_error
+        raise RuntimeError("Application initialization timed out")
+
+    if _init_error:
+        raise _init_error
+
+    if _application is None:
+        raise RuntimeError("Application not initialized")
+
     return _application, _loop
+
+
+# Start initialization in background thread at module load (gunicorn worker startup)
+_init_thread = threading.Thread(target=_initialize_application, name="tg-init", daemon=True)
+_init_thread.start()
+
+# Also start ping thread
+start_ping_thread()
 
 
 @app.route("/health", methods=["GET"])
 def health():
     return jsonify({"ok": True, "service": "pcczy-reset-bot"})
+
+
+@app.route("/ready", methods=["GET"])
+def ready():
+    """Readiness probe - returns 200 only when Telegram app is fully initialized."""
+    if _init_error:
+        return jsonify({"ok": False, "error": str(_init_error)}), 503
+    if not _init_done.is_set():
+        return jsonify({"ok": False, "initializing": True}), 503
+    return jsonify({"ok": True, "initialized": True})
 
 
 @app.route("/webhook/<secret>", methods=["POST"])
@@ -110,7 +167,7 @@ def webhook(secret):
     if not isinstance(data, dict):
         return "bad request", 400
     try:
-        application, loop = _ensure_application()
+        application, loop = ensure_application()
         update = Update.de_json(data, application.bot)
         future = asyncio.run_coroutine_threadsafe(
             application.process_update(update), loop
@@ -122,32 +179,10 @@ def webhook(secret):
         return "error", 500
 
 
-_bg_init_started = False
-_bg_init_lock = threading.Lock()
-
-
-def start_background_init():
-    """Load state and start Telegram/monitoring in the background after boot."""
-    global _bg_init_started
-    with _bg_init_lock:
-        if _bg_init_started:
-            return
-        _bg_init_started = True
-
-    def _init():
-        try:
-            _ensure_application()
-            logging.info("background application init complete")
-        except Exception:
-            logging.exception("background application init failed")
-
-    threading.Thread(target=_init, name="tg-bot-init", daemon=True).start()
-
-
-start_ping_thread()
-start_background_init()
-
-
 if __name__ == "__main__":
+    # For local development: wait for init to complete
+    _init_thread.join(timeout=60)
+    if _init_error:
+        raise _init_error
     port = int(os.environ.get("PORT", "8080"))
     app.run(host="0.0.0.0", port=port)
