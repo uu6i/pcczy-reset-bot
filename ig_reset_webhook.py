@@ -1,9 +1,14 @@
+"""
+Flask webhook entrypoint for Render deployment.
+Runs Telegram bot application with synchronous initialization at module load.
+"""
+
 import asyncio
 import logging
 import os
+import sys
 import threading
 import time
-import traceback
 
 import requests
 from flask import Flask, jsonify, request
@@ -14,17 +19,19 @@ import ig_reset_bot as botmod
 logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     level=logging.INFO,
+    stream=sys.stdout,
 )
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 app = Flask(__name__)
 
+# Module-level state
 _application = None
 _loop = None
 _loop_thread = None
 _init_error = None
-_loop_alive = False
+_loop_ready = threading.Event()
 _loop_error = None
 
 
@@ -72,58 +79,72 @@ def start_ping_thread():
         logging.info("self-ping started url=%s interval=%ss", target, interval)
 
 
+def _run_event_loop(loop):
+    """Run the asyncio event loop forever with error capture."""
+    global _loop_error, _loop_ready
+    asyncio.set_event_loop(loop)
+    logging.info("Event loop run_forever STARTED")
+    _loop_ready.set()
+    try:
+        loop.run_forever()
+    except Exception as exc:
+        _loop_error = exc
+        logging.exception("Event loop run_forever CRASHED")
+    finally:
+        logging.info("Event loop run_forever STOPPED")
+
+
 def _initialize_application():
     """Synchronously initialize the Telegram application and start event loop."""
-    global _application, _loop, _loop_thread, _init_error, _loop_alive, _loop_error
+    global _application, _loop, _loop_thread, _init_error, _loop_error, _loop_ready
+
     try:
         logging.info("Starting Telegram application initialization...")
+
+        # Load state first
         botmod.load_store()
         logging.info("State loaded from GitHub/local")
+
+        # Start monitor scheduler
         try:
             botmod.start_monitor_scheduler()
             logging.info("Monitor scheduler started")
         except Exception:
             logging.exception("monitor scheduler failed to start")
 
+        # Build the Telegram application
         application = botmod.build_application(webhook=True)
         logging.info("Telegram application built")
 
-        # Create event loop in a dedicated thread
+        # Create event loop and run it in a dedicated thread
         loop = asyncio.new_event_loop()
         _loop = loop
 
-        def run_loop():
-            global _loop_alive, _loop_error
-            asyncio.set_event_loop(loop)
-            _loop_alive = True
-            logging.info("Event loop run_forever STARTED")
-            try:
-                loop.run_forever()
-            except Exception as exc:
-                _loop_error = exc
-                logging.exception("Event loop run_forever CRASHED")
-            finally:
-                _loop_alive = False
-                logging.info("Event loop run_forever STOPPED")
-
-        _loop_thread = threading.Thread(target=run_loop, daemon=True, name="tg-event-loop")
+        _loop_thread = threading.Thread(target=_run_event_loop, args=(loop,), daemon=True, name="tg-event-loop")
         _loop_thread.start()
         logging.info("Event loop thread STARTED")
 
-        # Wait a moment for the loop to start
-        time.sleep(0.5)
+        # Wait for the event loop to be ready
+        if not _loop_ready.wait(timeout=10):
+            raise RuntimeError("Event loop failed to start within 10 seconds")
+
+        if _loop_error:
+            raise RuntimeError(f"Event loop crashed during startup: {_loop_error}")
 
         # Initialize and start the application on the event loop
+        logging.info("Initializing Telegram application...")
         future_init = asyncio.run_coroutine_threadsafe(application.initialize(), loop)
         future_init.result(timeout=30)
         logging.info("Telegram application initialized")
 
+        logging.info("Starting Telegram application...")
         future_start = asyncio.run_coroutine_threadsafe(application.start(), loop)
         future_start.result(timeout=30)
         logging.info("Telegram application started")
 
         _application = application
         logging.info("Telegram application initialization COMPLETE")
+
     except Exception as exc:
         _init_error = exc
         logging.exception("Telegram application initialization FAILED")
@@ -131,12 +152,17 @@ def _initialize_application():
 
 
 def ensure_application():
-    """Get the initialized application."""
-    global _application, _loop
+    """Get the initialized application, raising any initialization errors."""
+    global _application, _loop, _loop_thread, _loop_error
     if _init_error:
         raise _init_error
+    if _loop_error:
+        raise RuntimeError(f"Event loop crashed: {_loop_error}")
     if _application is None:
-        raise RuntimeError("Application not initialized (initialization may have failed silently)")
+        raise RuntimeError("Application not initialized")
+    # Check if loop thread is still alive
+    if _loop_thread and not _loop_thread.is_alive():
+        raise RuntimeError("Event loop thread died unexpectedly")
     return _application, _loop
 
 
@@ -162,8 +188,12 @@ def ready():
     """Readiness probe - returns 200 only when Telegram app is fully initialized."""
     if _init_error:
         return jsonify({"ok": False, "error": str(_init_error)}), 503
+    if _loop_error:
+        return jsonify({"ok": False, "error": f"Event loop crashed: {_loop_error}"}), 503
     if _application is None:
         return jsonify({"ok": False, "initializing": True}), 503
+    if _loop_thread and not _loop_thread.is_alive():
+        return jsonify({"ok": False, "error": "Event loop thread dead"}), 503
     return jsonify({"ok": True, "initialized": True})
 
 
@@ -174,10 +204,10 @@ def debug():
         "ok": True,
         "application_initialized": _application is not None,
         "init_error": str(_init_error) if _init_error else None,
-        "loop_thread_alive": _loop_thread.is_alive() if _loop_thread else False,
-        "loop_alive": _loop_alive,
-        "loop_thread_name": _loop_thread.name if _loop_thread else None,
         "loop_error": str(_loop_error) if _loop_error else None,
+        "loop_thread_alive": _loop_thread.is_alive() if _loop_thread else False,
+        "loop_thread_name": _loop_thread.name if _loop_thread else None,
+        "loop_ready_set": _loop_ready.is_set(),
     })
 
 
@@ -196,9 +226,8 @@ def webhook(secret):
         future = asyncio.run_coroutine_threadsafe(
             application.process_update(update), loop
         )
-        logging.info("Webhook waiting for process_update future...")
         future.result(timeout=120)
-        logging.info("Webhook process_update completed")
+        logging.info("Webhook processed update_id=%s", data.get("update_id"))
         return "ok", 200
     except Exception as exc:
         logging.exception("webhook processing failed: %s", type(exc).__name__)
