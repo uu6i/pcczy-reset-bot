@@ -33,6 +33,7 @@ _loop_thread = None
 _init_error = None
 _loop_ready = threading.Event()
 _loop_error = None
+_keepalive_handle = None
 
 
 def _ping_target():
@@ -79,11 +80,19 @@ def start_ping_thread():
         logging.info("self-ping started url=%s interval=%ss", target, interval)
 
 
+def _keepalive(loop):
+    """Keep the event loop alive by scheduling a recurring callback."""
+    logging.debug("Keepalive tick")
+    loop.call_later(30, _keepalive, loop)
+
+
 def _run_event_loop(loop):
-    """Run the asyncio event loop forever with error capture."""
-    global _loop_error, _loop_ready
+    """Run the asyncio event loop forever with error capture and keepalive."""
+    global _loop_error, _loop_ready, _keepalive_handle
     asyncio.set_event_loop(loop)
     logging.info("Event loop run_forever STARTED")
+    # Schedule keepalive to prevent run_forever from exiting when idle
+    _keepalive_handle = loop.call_soon(_keepalive, loop)
     _loop_ready.set()
     try:
         loop.run_forever()
@@ -91,6 +100,8 @@ def _run_event_loop(loop):
         _loop_error = exc
         logging.exception("Event loop run_forever CRASHED")
     finally:
+        if _keepalive_handle:
+            _keepalive_handle.cancel()
         logging.info("Event loop run_forever STOPPED")
 
 
