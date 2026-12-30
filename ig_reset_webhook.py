@@ -21,6 +21,7 @@ app = Flask(__name__)
 
 _application = None
 _loop = None
+_loop_thread = None
 _init_error = None
 
 
@@ -69,8 +70,8 @@ def start_ping_thread():
 
 
 def _initialize_application():
-    """Synchronously initialize the Telegram application at module load."""
-    global _application, _loop, _init_error
+    """Synchronously initialize the Telegram application and start event loop."""
+    global _application, _loop, _loop_thread, _init_error
     try:
         logging.info("Starting Telegram application initialization...")
         botmod.load_store()
@@ -84,21 +85,28 @@ def _initialize_application():
         application = botmod.build_application(webhook=True)
         logging.info("Telegram application built")
 
-        # Use a dedicated event loop in this thread (main thread)
+        # Create event loop in a dedicated thread
         loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        logging.info("Event loop created")
+        _loop = loop
 
-        logging.info("Initializing Telegram application...")
-        loop.run_until_complete(application.initialize())
+        def run_loop():
+            asyncio.set_event_loop(loop)
+            loop.run_forever()
+
+        _loop_thread = threading.Thread(target=run_loop, daemon=True, name="tg-event-loop")
+        _loop_thread.start()
+        logging.info("Event loop thread started")
+
+        # Initialize and start the application on the event loop
+        future_init = asyncio.run_coroutine_threadsafe(application.initialize(), loop)
+        future_init.result(timeout=30)
         logging.info("Telegram application initialized")
 
-        logging.info("Starting Telegram application...")
-        loop.run_until_complete(application.start())
+        future_start = asyncio.run_coroutine_threadsafe(application.start(), loop)
+        future_start.result(timeout=30)
         logging.info("Telegram application started")
 
         _application = application
-        _loop = loop
         logging.info("Telegram application initialization COMPLETE")
     except Exception as exc:
         _init_error = exc
@@ -118,7 +126,6 @@ def ensure_application():
 
 # ============================================================
 # MODULE-LEVEL INITIALIZATION - runs when gunicorn loads the app
-# This blocks until the Telegram application is fully ready
 # ============================================================
 logging.info("=== Starting application initialization at module load ===")
 _initialize_application()
