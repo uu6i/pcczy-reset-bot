@@ -4,6 +4,7 @@
 
 import asyncio
 import base64
+import copy
 import html
 import io
 import json
@@ -19,6 +20,10 @@ from pathlib import Path
 
 import requests
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Update
+
+import monitor_core
+import monitor_engine
+import monitor_ui
 from telegram.constants import ParseMode
 from telegram.ext import (
     Application,
@@ -41,6 +46,9 @@ STATE_GITHUB_REPO = os.environ.get("STATE_GITHUB_REPO", "").strip()
 STATE_GITHUB_PATH = os.environ.get("STATE_GITHUB_PATH", "ig_reset_data.json").strip()
 STATE_GITHUB_BRANCH = os.environ.get("STATE_GITHUB_BRANCH", "main").strip()
 _STATE_LOCK = threading.Lock()
+_SAVE_LOCK = threading.RLock()
+_MONITOR_LOCK = threading.Lock()
+MONITOR = None
 _STATE_SHA = None
 
 SEARCH_URL = "https://www.instagram.com/async/wbloks/fetch/?appid=com.bloks.www.caa.ar.search.async&type=action&__bkv=267deda8f69a9cc0fb28979c97e7be0752d19fff71f75baaa40176a08ac05b56"
@@ -61,6 +69,7 @@ STORE = {
     "reviews": {},
     "complaints": {},
     "stats": {},
+    "monitor": monitor_core.default_monitor_state(),
 }
 
 STAT_KEYS = (
@@ -107,24 +116,33 @@ def _github_load_state():
         + "/contents/"
         + urllib.parse.quote(STATE_GITHUB_PATH)
     )
-    try:
-        resp = requests.get(
-            url,
-            headers=_state_headers(),
-            params={"ref": STATE_GITHUB_BRANCH},
-            timeout=20,
-        )
-        if resp.status_code != 200:
-            log.warning("state load failed status=%s", resp.status_code)
-            return None
-        body = resp.json()
-        raw = base64.b64decode(body.get("content", ""))
-        data = json.loads(raw.decode("utf-8"))
-        _STATE_SHA = body.get("sha")
-        return data if isinstance(data, dict) else None
-    except Exception:
-        log.exception("state load failed")
-        return None
+    last_exc = None
+    for attempt in range(2):
+        try:
+            resp = requests.get(
+                url,
+                headers=_state_headers(),
+                params={"ref": STATE_GITHUB_BRANCH},
+                timeout=20,
+            )
+            if resp.status_code != 200:
+                log.warning("state load failed status=%s", resp.status_code)
+                if resp.status_code >= 500 and attempt == 0:
+                    time.sleep(0.5)
+                    continue
+                return None
+            body = resp.json()
+            raw = base64.b64decode(body.get("content", ""))
+            data = json.loads(raw.decode("utf-8"))
+            _STATE_SHA = body.get("sha")
+            return data if isinstance(data, dict) else None
+        except Exception as exc:
+            last_exc = exc
+            if attempt == 0:
+                time.sleep(0.5)
+    if last_exc is not None:
+        log.warning("state load failed: %s", type(last_exc).__name__)
+    return None
 
 
 def _github_save_state(payload):
@@ -142,32 +160,44 @@ def _github_save_state(payload):
     ).decode("ascii")
     with _STATE_LOCK:
         try:
-            if _STATE_SHA is None:
-                current = requests.get(
-                    url,
-                    headers=_state_headers(),
-                    params={"ref": STATE_GITHUB_BRANCH},
-                    timeout=20,
+            for attempt in range(2):
+                if _STATE_SHA is None:
+                    current = requests.get(
+                        url,
+                        headers=_state_headers(),
+                        params={"ref": STATE_GITHUB_BRANCH},
+                        timeout=20,
+                    )
+                    if current.status_code == 200:
+                        _STATE_SHA = current.json().get("sha")
+                    elif current.status_code != 404:
+                        log.warning("state save lookup status=%s", current.status_code)
+                        return
+                body = {
+                    "message": "Update reset bot state",
+                    "content": content,
+                    "branch": STATE_GITHUB_BRANCH,
+                }
+                if _STATE_SHA:
+                    body["sha"] = _STATE_SHA
+                resp = requests.put(
+                    url, headers=_state_headers(), json=body, timeout=25
                 )
-                if current.status_code == 200:
-                    _STATE_SHA = current.json().get("sha")
-                elif current.status_code != 404:
-                    log.warning("state save lookup status=%s", current.status_code)
+                if resp.status_code in (200, 201):
+                    _STATE_SHA = resp.json().get("content", {}).get("sha")
                     return
-            body = {
-                "message": "Update reset bot state",
-                "content": content,
-                "branch": STATE_GITHUB_BRANCH,
-            }
-            if _STATE_SHA:
-                body["sha"] = _STATE_SHA
-            resp = requests.put(
-                url, headers=_state_headers(), json=body, timeout=25
-            )
-            if resp.status_code in (200, 201):
-                _STATE_SHA = resp.json().get("content", {}).get("sha")
-            else:
+                if resp.status_code in (409, 422) and attempt == 0:
+                    current = requests.get(
+                        url,
+                        headers=_state_headers(),
+                        params={"ref": STATE_GITHUB_BRANCH},
+                        timeout=20,
+                    )
+                    if current.status_code == 200:
+                        _STATE_SHA = current.json().get("sha")
+                        continue
                 log.warning("state save failed status=%s", resp.status_code)
+                return
         except Exception:
             log.exception("state save failed")
 
@@ -204,6 +234,12 @@ def load_store():
     if isinstance(data.get("stats"), dict):
         stats = {k: int(data["stats"].get(k, 0) or 0) for k in STAT_KEYS}
         STORE["stats"] = stats
+    if isinstance(data.get("monitor"), dict):
+        STORE["monitor"] = data["monitor"]
+    else:
+        STORE.setdefault("monitor", monitor_core.default_monitor_state())
+    if MONITOR is not None:
+        MONITOR.ensure_state()
 
     for part in os.environ.get("ADMIN_ID", "").split(","):
         part = part.strip()
@@ -211,31 +247,76 @@ def load_store():
             STORE["admins"].append(int(part))
 
 
-def save_store():
-    stats = {k: int(STORE.get("stats", {}).get(k, 0) or 0) for k in STAT_KEYS}
-    STORE["stats"] = stats
-    payload = {
-        "cookies": STORE["cookies"],
-        "cookies_updated": STORE.get("cookies_updated"),
-        "cookies_status": STORE.get("cookies_status", "loaded"),
-        "admins": STORE.get("admins", []),
-        "invites": STORE.get("invites", {}),
-        "users": STORE.get("users", {}),
-        "reviews": STORE.get("reviews", {}),
-        "complaints": STORE.get("complaints", {}),
-        "stats": stats,
-    }
-    tmp = DATA_FILE.with_name(DATA_FILE.name + ".tmp")
-    try:
-        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        os.replace(tmp, DATA_FILE)
+def save_store(remote=True):
+    with _SAVE_LOCK:
+        stats = {k: int(STORE.get("stats", {}).get(k, 0) or 0) for k in STAT_KEYS}
+        STORE["stats"] = stats
+        raw_monitor = STORE.get("monitor") or monitor_core.default_monitor_state()
+        monitor_copy = raw_monitor
+        for attempt in range(3):
+            try:
+                monitor_copy = copy.deepcopy(raw_monitor)
+                break
+            except Exception:
+                if attempt == 2:
+                    log.warning("monitor state copy failed; saving last reference")
+                else:
+                    time.sleep(0.02)
+        payload = {
+            "cookies": STORE["cookies"],
+            "cookies_updated": STORE.get("cookies_updated"),
+            "cookies_status": STORE.get("cookies_status", "loaded"),
+            "admins": STORE.get("admins", []),
+            "invites": STORE.get("invites", {}),
+            "users": STORE.get("users", {}),
+            "reviews": STORE.get("reviews", {}),
+            "complaints": STORE.get("complaints", {}),
+            "stats": stats,
+            "monitor": monitor_copy,
+        }
+        serialized = None
+        for attempt in range(3):
+            try:
+                serialized = json.dumps(payload, indent=2)
+                break
+            except Exception:
+                if attempt == 2:
+                    log.exception("state serialization failed")
+                else:
+                    time.sleep(0.05)
+        if serialized is None:
+            return
+        tmp = DATA_FILE.with_name(DATA_FILE.name + ".tmp")
         try:
-            os.chmod(DATA_FILE, 0o600)
+            tmp.write_text(serialized, encoding="utf-8")
+            os.replace(tmp, DATA_FILE)
+            try:
+                os.chmod(DATA_FILE, 0o600)
+            except OSError:
+                pass
         except OSError:
             pass
-    except OSError:
-        pass
-    _github_save_state(payload)
+        if remote:
+            _github_save_state(payload)
+
+
+def get_monitor():
+    global MONITOR
+    with _MONITOR_LOCK:
+        if MONITOR is None:
+            MONITOR = monitor_engine.MonitorEngine(
+                STORE,
+                save_store,
+                notifier=monitor_ui.send_telegram_alert,
+            )
+        return MONITOR
+
+
+def start_monitor_scheduler():
+    engine = get_monitor()
+    engine.ensure_state()
+    engine.start()
+    return engine
 
 
 def is_admin(user):
@@ -1063,9 +1144,12 @@ def home_keyboard(user):
             [
                 [
                     InlineKeyboardButton("Reset account", callback_data="reset"),
-                    InlineKeyboardButton("Admin panel", callback_data="admin"),
+                    InlineKeyboardButton("Account monitor", callback_data="mon:home"),
                 ],
-                [InlineKeyboardButton("Instagram DMs", callback_data="dm:inbox")],
+                [
+                    InlineKeyboardButton("Admin panel", callback_data="admin"),
+                    InlineKeyboardButton("Instagram DMs", callback_data="dm:inbox"),
+                ],
                 [
                     InlineKeyboardButton("Review bot", callback_data="review"),
                     InlineKeyboardButton("Report issue", callback_data="complaint"),
@@ -1078,8 +1162,9 @@ def home_keyboard(user):
             [
                 [
                     InlineKeyboardButton("Reset account", callback_data="reset"),
-                    InlineKeyboardButton("Redeem invite", callback_data="redeem"),
+                    InlineKeyboardButton("Account monitor", callback_data="mon:home"),
                 ],
+                [InlineKeyboardButton("Redeem invite", callback_data="redeem")],
                 [
                     InlineKeyboardButton("Review bot", callback_data="review"),
                     InlineKeyboardButton("Report issue", callback_data="complaint"),
@@ -1092,6 +1177,7 @@ def home_keyboard(user):
         )
     return InlineKeyboardMarkup(
         [
+            [InlineKeyboardButton("Account monitor", callback_data="mon:home")],
             [InlineKeyboardButton("Redeem invite", callback_data="redeem")],
             [
                 InlineKeyboardButton("Review bot", callback_data="review"),
@@ -1209,12 +1295,15 @@ def help_text(user=None):
         ("03", "The bot requests the reset code"),
         ("04", "Check the inbox and spam folder"),
     ]
+    rows.append(("05", "Use Account monitor to track public profiles"))
     if user is not None and not is_admin(user):
-        rows.append(("05", "Review the bot or report an issue"))
+        rows.append(("06", "Review the bot or report an issue"))
     return panel(
         "HELP",
         rows,
-        "Each lookup uses one access credit. If Instagram blocks the code send, the credit is refunded. Accepted requests can take a few minutes to arrive.",
+        "Each reset lookup uses one access credit. If Instagram blocks the code send, the credit is refunded. "
+        "Accepted requests can take a few minutes to arrive. Monitoring is invitation-only and tracks public source changes; "
+        "unavailable profiles are not automatically treated as banned.",
     )
 
 
@@ -1356,7 +1445,10 @@ def admin_panel_keyboard():
                 InlineKeyboardButton("Reviews", callback_data="adm:reviews"),
                 InlineKeyboardButton("Complaints", callback_data="adm:complaints"),
             ],
-            [InlineKeyboardButton("Instagram DMs", callback_data="dm:inbox")],
+            [
+                InlineKeyboardButton("Instagram DMs", callback_data="dm:inbox"),
+                InlineKeyboardButton("Monitor admin", callback_data="mona:home"),
+            ],
             [
                 InlineKeyboardButton("Stats", callback_data="adm:stats"),
                 InlineKeyboardButton("Back", callback_data="home"),
@@ -2366,6 +2458,7 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "awaiting_complaint",
         "awaiting_review_comment",
         "dm_pending",
+        "monitor_state",
     ):
         context.user_data.pop(key, None)
     user = update.effective_user
@@ -2510,6 +2603,41 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pass
         return
 
+    if data.startswith("mon:") or data.startswith("mona:"):
+        if data.startswith("mona:") and not is_admin(user):
+            try:
+                await q.answer("Not authorized", show_alert=True)
+            except Exception:
+                pass
+            return
+        if (
+            data.startswith("mon:")
+            and not is_admin(user)
+            and not access_state(user)["allowed"]
+        ):
+            try:
+                await q.answer()
+            except Exception:
+                pass
+            try:
+                await q.edit_message_text(
+                    access_required_text(access_state(user)),
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=access_required_keyboard(),
+                )
+            except Exception:
+                pass
+            return
+        try:
+            await q.answer()
+        except Exception:
+            pass
+        try:
+            await monitor_ui.handle_callback(update, context, data)
+        except Exception:
+            log.exception("monitor callback handling failed")
+        return
+
     admin_only = (
         data in ("admin", "cookies", "cookie_change")
         or data.startswith("adm:")
@@ -2545,6 +2673,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "awaiting_complaint",
                 "awaiting_review_comment",
                 "dm_pending",
+                "monitor_state",
             ):
                 context.user_data.pop(key, None)
             touch_user(user)
@@ -3028,6 +3157,21 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     touch_user(user)
 
+    if context.user_data.get("monitor_state"):
+        try:
+            handled = await monitor_ui.handle_text_state(update, context)
+        except Exception:
+            log.exception("monitor text state failed")
+            context.user_data.pop("monitor_state", None)
+            await update.message.reply_text(
+                panel("MONITOR", None, "Something went wrong. Please try again."),
+                parse_mode=ParseMode.HTML,
+                reply_markup=home_keyboard(user),
+            )
+            return
+        if handled:
+            return
+
     if context.user_data.get("dm_pending"):
         pending = context.user_data.get("dm_pending") or {}
         if not is_admin(user):
@@ -3288,6 +3432,7 @@ def build_application(webhook=False):
     app.add_handler(CommandHandler("admin", cmd_admin))
     app.add_handler(CommandHandler("cookies", cmd_cookies))
     app.add_handler(CommandHandler("dm", cmd_dm))
+    app.add_handler(CommandHandler("monitor", monitor_ui.cmd_monitor))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
@@ -3303,6 +3448,10 @@ def main():
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     load_store()
+    try:
+        start_monitor_scheduler()
+    except Exception:
+        log.exception("monitor scheduler failed to start")
     app = build_application(webhook=False)
     log.info("IG Reset Bot started")
     app.run_polling(allowed_updates=Update.ALL_TYPES)

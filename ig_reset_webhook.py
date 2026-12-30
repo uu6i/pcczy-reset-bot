@@ -77,6 +77,10 @@ def _ensure_application():
     with _init_lock:
         if _application is None:
             botmod.load_store()
+            try:
+                botmod.start_monitor_scheduler()
+            except Exception:
+                logging.exception("monitor scheduler failed to start")
             application = botmod.build_application(webhook=True)
             loop = asyncio.new_event_loop()
             thread = threading.Thread(target=loop.run_forever, daemon=True)
@@ -118,7 +122,30 @@ def webhook(secret):
         return "error", 500
 
 
+_bg_init_started = False
+_bg_init_lock = threading.Lock()
+
+
+def start_background_init():
+    """Load state and start Telegram/monitoring in the background after boot."""
+    global _bg_init_started
+    with _bg_init_lock:
+        if _bg_init_started:
+            return
+        _bg_init_started = True
+
+    def _init():
+        try:
+            _ensure_application()
+            logging.info("background application init complete")
+        except Exception:
+            logging.exception("background application init failed")
+
+    threading.Thread(target=_init, name="tg-bot-init", daemon=True).start()
+
+
 start_ping_thread()
+start_background_init()
 
 
 if __name__ == "__main__":
