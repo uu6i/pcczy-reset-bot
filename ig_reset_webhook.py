@@ -1,6 +1,6 @@
 """
 Flask webhook entrypoint for Render deployment.
-Runs Telegram bot application with synchronous initialization at module load.
+Runs Telegram bot application with robust event loop management.
 """
 
 import asyncio
@@ -9,6 +9,7 @@ import os
 import sys
 import threading
 import time
+import traceback
 
 import requests
 from flask import Flask, jsonify, request
@@ -33,7 +34,7 @@ _loop_thread = None
 _init_error = None
 _loop_ready = threading.Event()
 _loop_error = None
-_keepalive_handle = None
+_keepalive_task = None
 
 
 def _ping_target():
@@ -80,29 +81,44 @@ def start_ping_thread():
         logging.info("self-ping started url=%s interval=%ss", target, interval)
 
 
-def _keepalive(loop):
-    """Keep the event loop alive by scheduling a recurring callback."""
-    logging.debug("Keepalive tick")
-    loop.call_later(30, _keepalive, loop)
+async def _keepalive(loop):
+    """Keep the event loop alive by waiting on an event."""
+    while True:
+        try:
+            await asyncio.sleep(30)
+            logging.debug("Keepalive tick - loop still running")
+        except asyncio.CancelledError:
+            logging.info("Keepalive task cancelled")
+            break
+        except Exception as exc:
+            logging.warning("Keepalive error: %s", exc)
 
 
 def _run_event_loop(loop):
-    """Run the asyncio event loop forever with error capture and keepalive."""
-    global _loop_error, _loop_ready, _keepalive_handle
+    """Run the asyncio event loop with keepalive task."""
+    global _loop_error, _loop_ready, _keepalive_task
     asyncio.set_event_loop(loop)
-    logging.info("Event loop run_forever STARTED")
-    # Schedule keepalive to prevent run_forever from exiting when idle
-    _keepalive_handle = loop.call_soon(_keepalive, loop)
+    logging.info("Event loop thread STARTED, running run_forever")
     _loop_ready.set()
+
+    # Create keepalive task
+    _keepalive_task = loop.create_task(_keepalive(loop))
+
     try:
         loop.run_forever()
+        logging.info("Event loop run_forever RETURNED (stop() called)")
     except Exception as exc:
         _loop_error = exc
-        logging.exception("Event loop run_forever CRASHED")
+        logging.exception("Event loop run_forever CRASHED: %s", exc)
+        traceback.print_exc()
     finally:
-        if _keepalive_handle:
-            _keepalive_handle.cancel()
-        logging.info("Event loop run_forever STOPPED")
+        if _keepalive_task and not _keepalive_task.done():
+            _keepalive_task.cancel()
+            try:
+                loop.run_until_complete(_keepalive_task)
+            except Exception:
+                pass
+        logging.info("Event loop thread STOPPED")
 
 
 def _initialize_application():
