@@ -1683,13 +1683,17 @@ def reset_result_text(user, target, result):
             uses_row = ("USES LEFT", int(rec.get("uses_left", 0) or 0))
 
     if status == "ok":
-        rows = [("ACCOUNT", target), ("STATUS", "ACCEPTED")]
+        contact = str(result.get("contact") or "").strip()
+        rows = [("ACCOUNT", target)]
+        if contact and contact.lower() != target.lower():
+            rows.append(("SENT TO", contact))
+        rows.append(("STATUS", "ACCEPTED"))
         if uses_row:
             rows.append(uses_row)
         return panel(
             "REQUEST ACCEPTED",
             rows,
-            "Instagram accepted the reset request. Check the inbox and spam folder; delivery can take a few minutes. If no code arrives, wait before retrying.",
+            "Instagram accepted the reset request. Check the inbox, spam, and all mail folders; delivery can take a few minutes. If no code arrives, wait before retrying.",
         )
 
     if status == "rate_limited":
