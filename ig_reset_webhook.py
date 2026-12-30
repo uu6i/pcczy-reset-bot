@@ -3,6 +3,7 @@ import logging
 import os
 import threading
 import time
+import traceback
 
 import requests
 from flask import Flask, jsonify, request
@@ -24,6 +25,7 @@ _loop = None
 _loop_thread = None
 _init_error = None
 _loop_alive = False
+_loop_error = None
 
 
 def _ping_target():
@@ -72,7 +74,7 @@ def start_ping_thread():
 
 def _initialize_application():
     """Synchronously initialize the Telegram application and start event loop."""
-    global _application, _loop, _loop_thread, _init_error, _loop_alive
+    global _application, _loop, _loop_thread, _init_error, _loop_alive, _loop_error
     try:
         logging.info("Starting Telegram application initialization...")
         botmod.load_store()
@@ -91,12 +93,15 @@ def _initialize_application():
         _loop = loop
 
         def run_loop():
-            global _loop_alive
+            global _loop_alive, _loop_error
             asyncio.set_event_loop(loop)
             _loop_alive = True
             logging.info("Event loop run_forever STARTED")
             try:
                 loop.run_forever()
+            except Exception as exc:
+                _loop_error = exc
+                logging.exception("Event loop run_forever CRASHED")
             finally:
                 _loop_alive = False
                 logging.info("Event loop run_forever STOPPED")
@@ -104,6 +109,9 @@ def _initialize_application():
         _loop_thread = threading.Thread(target=run_loop, daemon=True, name="tg-event-loop")
         _loop_thread.start()
         logging.info("Event loop thread STARTED")
+
+        # Wait a moment for the loop to start
+        time.sleep(0.5)
 
         # Initialize and start the application on the event loop
         future_init = asyncio.run_coroutine_threadsafe(application.initialize(), loop)
@@ -169,6 +177,7 @@ def debug():
         "loop_thread_alive": _loop_thread.is_alive() if _loop_thread else False,
         "loop_alive": _loop_alive,
         "loop_thread_name": _loop_thread.name if _loop_thread else None,
+        "loop_error": str(_loop_error) if _loop_error else None,
     })
 
 
