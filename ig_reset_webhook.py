@@ -23,6 +23,7 @@ _application = None
 _loop = None
 _loop_thread = None
 _init_error = None
+_loop_alive = False
 
 
 def _ping_target():
@@ -71,7 +72,7 @@ def start_ping_thread():
 
 def _initialize_application():
     """Synchronously initialize the Telegram application and start event loop."""
-    global _application, _loop, _loop_thread, _init_error
+    global _application, _loop, _loop_thread, _init_error, _loop_alive
     try:
         logging.info("Starting Telegram application initialization...")
         botmod.load_store()
@@ -90,12 +91,19 @@ def _initialize_application():
         _loop = loop
 
         def run_loop():
+            global _loop_alive
             asyncio.set_event_loop(loop)
-            loop.run_forever()
+            _loop_alive = True
+            logging.info("Event loop run_forever STARTED")
+            try:
+                loop.run_forever()
+            finally:
+                _loop_alive = False
+                logging.info("Event loop run_forever STOPPED")
 
         _loop_thread = threading.Thread(target=run_loop, daemon=True, name="tg-event-loop")
         _loop_thread.start()
-        logging.info("Event loop thread started")
+        logging.info("Event loop thread STARTED")
 
         # Initialize and start the application on the event loop
         future_init = asyncio.run_coroutine_threadsafe(application.initialize(), loop)
@@ -151,6 +159,19 @@ def ready():
     return jsonify({"ok": True, "initialized": True})
 
 
+@app.route("/debug", methods=["GET"])
+def debug():
+    """Debug endpoint to check event loop thread status."""
+    return jsonify({
+        "ok": True,
+        "application_initialized": _application is not None,
+        "init_error": str(_init_error) if _init_error else None,
+        "loop_thread_alive": _loop_thread.is_alive() if _loop_thread else False,
+        "loop_alive": _loop_alive,
+        "loop_thread_name": _loop_thread.name if _loop_thread else None,
+    })
+
+
 @app.route("/webhook/<secret>", methods=["POST"])
 def webhook(secret):
     expected = os.environ.get("WEBHOOK_SECRET", "")
@@ -161,14 +182,17 @@ def webhook(secret):
         return "bad request", 400
     try:
         application, loop = ensure_application()
+        logging.info("Webhook received update_id=%s", data.get("update_id"))
         update = Update.de_json(data, application.bot)
         future = asyncio.run_coroutine_threadsafe(
             application.process_update(update), loop
         )
+        logging.info("Webhook waiting for process_update future...")
         future.result(timeout=120)
+        logging.info("Webhook process_update completed")
         return "ok", 200
-    except Exception:
-        logging.exception("webhook processing failed")
+    except Exception as exc:
+        logging.exception("webhook processing failed: %s", type(exc).__name__)
         return "error", 500
 
 
