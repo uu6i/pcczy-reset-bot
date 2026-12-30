@@ -422,6 +422,45 @@ def _post_headers(tokens, cookie_str):
     }
 
 
+def _session_cookie_str(base_cookie_str, session):
+    merged = cookie_dict(base_cookie_str)
+    for cookie in session.cookies:
+        merged[cookie.name] = cookie.value
+    return "; ".join(f"{k}={v}" for k, v in merged.items())
+
+
+def _solve_rd_challenge(session, cookie_str, resp):
+    if resp.status_code != 403 or "__rd_verify_" not in resp.text:
+        return cookie_str, resp
+    match = re.search(r"fetch\('(/__rd_verify_[^']+)'", resp.text)
+    if not match:
+        return cookie_str, resp
+    challenge_url = "https://www.instagram.com" + match.group(1)
+    try:
+        session.post(
+            challenge_url,
+            headers={
+                "User-Agent": UA,
+                "Referer": "https://www.instagram.com/accounts/password/reset/",
+                "Cookie": cookie_str,
+            },
+            timeout=REQUEST_TIMEOUT,
+        )
+    except requests.RequestException:
+        return cookie_str, resp
+    updated = _session_cookie_str(cookie_str, session)
+    try:
+        retry = session.get(
+            "https://www.instagram.com/accounts/password/reset/",
+            headers=_get_headers(cookie_dict(updated).get("csrftoken", ""), updated),
+            timeout=REQUEST_TIMEOUT,
+            allow_redirects=True,
+        )
+    except requests.RequestException:
+        return updated, resp
+    return updated, retry
+
+
 def load_tokens(cookie_str):
     cookies = cookie_dict(cookie_str)
     csrf = cookies.get("csrftoken", "")
@@ -429,8 +468,11 @@ def load_tokens(cookie_str):
         raise CookieError("sessionid is missing")
     if not csrf:
         raise CookieError("csrftoken is missing")
+    session = requests.Session()
+    for key, value in cookies.items():
+        session.cookies.set(key, value, domain=".instagram.com")
     try:
-        resp = requests.get(
+        resp = session.get(
             "https://www.instagram.com/accounts/password/reset/",
             headers=_get_headers(csrf, cookie_str),
             timeout=REQUEST_TIMEOUT,
@@ -439,6 +481,7 @@ def load_tokens(cookie_str):
     except requests.RequestException as exc:
         raise CookieError("Network error while verifying cookies") from exc
 
+    cookie_str, resp = _solve_rd_challenge(session, cookie_str, resp)
     if resp.status_code == 403:
         raise CookieError("Instagram rejected the request (HTTP 403)")
     if resp.status_code != 200:
@@ -446,6 +489,8 @@ def load_tokens(cookie_str):
     if "/accounts/password/reset" not in resp.url:
         raise CookieError("Session is logged out or expired")
 
+    cookies = cookie_dict(cookie_str)
+    csrf = cookies.get("csrftoken", csrf)
     text = resp.text
     m_fb = re.search(r'"DTSGIn(?:itial)?Data",\[\],\{"token":"([^"]+)"', text)
     m_lsd = re.search(r'"LSD",\[\],\{"token":"([^"]+)"', text)
@@ -460,6 +505,7 @@ def load_tokens(cookie_str):
         "lsd": lsd,
         "jazoest": jazoest,
         "csrf": csrf,
+        "cookie": cookie_str,
         "user_id": cookies.get("ds_user_id", ""),
     }
 
@@ -518,6 +564,7 @@ def reset_account(target, cookie_str):
             "contact": "",
         }
 
+    cookie_str = tokens.get("cookie") or cookie_str
     headers = _post_headers(tokens, cookie_str)
     lookup = target.lower() if "@" not in target else target
     try:
@@ -2177,7 +2224,8 @@ async def handle_cookie_update(message, raw_text):
     )
     try:
         cookie_str = parse_cookies(raw_text)
-        await asyncio.to_thread(load_tokens, cookie_str)
+        tokens = await asyncio.to_thread(load_tokens, cookie_str)
+        cookie_str = tokens.get("cookie", cookie_str)
     except (ValueError, CookieError) as exc:
         await status_msg.edit_text(
             panel(
