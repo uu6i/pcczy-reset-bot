@@ -21,11 +21,7 @@ app = Flask(__name__)
 
 _application = None
 _loop = None
-_init_lock = threading.Lock()
-_init_done = threading.Event()
 _init_error = None
-_ping_started = False
-_ping_lock = threading.Lock()
 
 
 def _ping_target():
@@ -73,7 +69,7 @@ def start_ping_thread():
 
 
 def _initialize_application():
-    """Synchronously initialize the Telegram application. Called once at startup."""
+    """Synchronously initialize the Telegram application at module load."""
     global _application, _loop, _init_error
     try:
         logging.info("Starting Telegram application initialization...")
@@ -88,18 +84,17 @@ def _initialize_application():
         application = botmod.build_application(webhook=True)
         logging.info("Telegram application built")
 
+        # Use a dedicated event loop in this thread (main thread)
         loop = asyncio.new_event_loop()
-        thread = threading.Thread(target=loop.run_forever, daemon=True, name="tg-event-loop")
-        thread.start()
-        logging.info("Event loop thread started")
+        asyncio.set_event_loop(loop)
+        logging.info("Event loop created")
 
-        # Initialize and start the application with shorter timeout
-        future_init = asyncio.run_coroutine_threadsafe(application.initialize(), loop)
-        future_init.result(timeout=30)
+        logging.info("Initializing Telegram application...")
+        loop.run_until_complete(application.initialize())
         logging.info("Telegram application initialized")
 
-        future_start = asyncio.run_coroutine_threadsafe(application.start(), loop)
-        future_start.result(timeout=30)
+        logging.info("Starting Telegram application...")
+        loop.run_until_complete(application.start())
         logging.info("Telegram application started")
 
         _application = application
@@ -109,37 +104,28 @@ def _initialize_application():
         _init_error = exc
         logging.exception("Telegram application initialization FAILED")
         raise
-    finally:
-        _init_done.set()
 
 
 def ensure_application():
-    """Get the initialized application, waiting for initialization if needed."""
+    """Get the initialized application."""
     global _application, _loop
-    if _application is not None:
-        return _application, _loop
-
-    # Wait for background initialization to complete (with timeout)
-    if not _init_done.wait(timeout=60):
-        logging.error("Initialization timed out after 60s")
-        if _init_error:
-            raise _init_error
-        raise RuntimeError("Application initialization timed out")
-
     if _init_error:
         raise _init_error
-
     if _application is None:
-        raise RuntimeError("Application not initialized")
-
+        raise RuntimeError("Application not initialized (initialization may have failed silently)")
     return _application, _loop
 
 
-# Start initialization in background thread at module load (gunicorn worker startup)
-_init_thread = threading.Thread(target=_initialize_application, name="tg-init", daemon=True)
-_init_thread.start()
+# ============================================================
+# MODULE-LEVEL INITIALIZATION - runs when gunicorn loads the app
+# This blocks until the Telegram application is fully ready
+# ============================================================
+logging.info("=== Starting application initialization at module load ===")
+_initialize_application()
+logging.info("=== Application initialization complete ===")
 
-# Also start ping thread
+_ping_started = False
+_ping_lock = threading.Lock()
 start_ping_thread()
 
 
@@ -153,7 +139,7 @@ def ready():
     """Readiness probe - returns 200 only when Telegram app is fully initialized."""
     if _init_error:
         return jsonify({"ok": False, "error": str(_init_error)}), 503
-    if not _init_done.is_set():
+    if _application is None:
         return jsonify({"ok": False, "initializing": True}), 503
     return jsonify({"ok": True, "initialized": True})
 
@@ -180,9 +166,5 @@ def webhook(secret):
 
 
 if __name__ == "__main__":
-    # For local development: wait for init to complete
-    _init_thread.join(timeout=60)
-    if _init_error:
-        raise _init_error
     port = int(os.environ.get("PORT", "8080"))
     app.run(host="0.0.0.0", port=port)
