@@ -14,6 +14,7 @@ import secrets
 import threading
 import time
 import urllib.parse
+import uuid
 from pathlib import Path
 
 import requests
@@ -1064,6 +1065,7 @@ def home_keyboard(user):
                     InlineKeyboardButton("Reset account", callback_data="reset"),
                     InlineKeyboardButton("Admin panel", callback_data="admin"),
                 ],
+                [InlineKeyboardButton("Instagram DMs", callback_data="dm:inbox")],
                 [
                     InlineKeyboardButton("Review bot", callback_data="review"),
                     InlineKeyboardButton("Report issue", callback_data="complaint"),
@@ -1354,6 +1356,7 @@ def admin_panel_keyboard():
                 InlineKeyboardButton("Reviews", callback_data="adm:reviews"),
                 InlineKeyboardButton("Complaints", callback_data="adm:complaints"),
             ],
+            [InlineKeyboardButton("Instagram DMs", callback_data="dm:inbox")],
             [
                 InlineKeyboardButton("Stats", callback_data="adm:stats"),
                 InlineKeyboardButton("Back", callback_data="home"),
@@ -1766,6 +1769,554 @@ def admin_only_text():
 
 
 # ---------------------------------------------------------------------------
+# Instagram Direct messages (GraphQL web API)
+# ---------------------------------------------------------------------------
+
+DM_INBOX_DOC_ID = "30244333481851968"
+DM_INBOX_FRIENDLY = "PolarisDirectInboxMobileQuery"
+DM_THREAD_DOC_ID = "29373939912287140"
+DM_THREAD_FRIENDLY = "IGDThreadDetailQuery"
+DM_SEND_DOC_ID = "28737274835943013"
+DM_SEND_FRIENDLY = "IGDirectTextSendMutation"
+DM_PAGE_SIZE = 8
+DM_MAX_MESSAGES = 15
+
+DTSG_RE = re.compile(r'\["DTSGInitialData",\[\],\{"token":"([^"]+)"\}')
+LSD_RE = re.compile(r'\["LSD",\[\],\{"token":"([^"]+)"\}')
+
+
+class InstagramDMError(Exception):
+    pass
+
+
+class InstagramSessionError(InstagramDMError):
+    pass
+
+
+def fmt_dm_time(ts_ms):
+    try:
+        ts = int(ts_ms) / 1000
+        return time.strftime("%d %b %H:%M", time.localtime(ts))
+    except Exception:
+        return "-"
+
+
+def _dm_int(value):
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _dm_content_label(content_type, text=""):
+    labels = {
+        "TEXT": "",
+        "MESSAGE_INLINE_SHARE": "shared post",
+        "MONTAGE_SHARE_XMA": "reel",
+        "XMA": "attachment",
+        "LINK": "link",
+        "STORY_SHARE": "story",
+        "REEL_SHARE": "reel",
+        "CLIP": "reel",
+        "MEDIA": "media",
+        "MEDIA_SHARE": "media",
+        "VOICE_MEDIA": "voice note",
+        "AUDIO": "audio",
+    }
+    label = labels.get(content_type or "", (content_type or "message").replace("_", " ").lower())
+    if label:
+        if text:
+            return f"[{label}] {text}"
+        return f"[{label}]"
+    return text or "[message]"
+
+
+class InstagramDMClient:
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._session = None
+        self._cookie_str = None
+        self._fb = ""
+        self._lsd = ""
+        self._jz = ""
+        self._device_id = str(uuid.uuid4())
+        self._viewer_username = ""
+
+    def _reset_session_locked(self):
+        self._session = None
+        self._cookie_str = None
+        self._fb = ""
+        self._lsd = ""
+        self._jz = ""
+
+    def _ensure_session_locked(self):
+        cookie_str = str(STORE.get("cookies") or "")
+        cookies = cookie_dict(cookie_str)
+        if not cookies.get("sessionid") or not cookies.get("csrftoken") or not cookies.get("ds_user_id"):
+            raise InstagramDMError(
+                "Instagram cookies are missing sessionid, csrftoken or ds_user_id."
+            )
+        if self._session is not None and self._cookie_str == cookie_str and self._fb and self._lsd:
+            return
+
+        session = requests.Session()
+        session.cookies.update(cookies)
+        get_headers = {
+            "User-Agent": UA,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Sec-Fetch-Site": "none",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Dest": "document",
+        }
+        try:
+            resp = session.get(
+                "https://www.instagram.com/direct/inbox/",
+                headers=get_headers,
+                timeout=REQUEST_TIMEOUT,
+                allow_redirects=True,
+            )
+        except requests.RequestException as exc:
+            raise InstagramDMError(
+                "Could not reach Instagram: " + type(exc).__name__
+            ) from exc
+        if resp.status_code != 200:
+            raise InstagramDMError(
+                f"Instagram returned HTTP {resp.status_code} while loading the inbox."
+            )
+        page = resp.text or ""
+        mfb = DTSG_RE.search(page)
+        mlsd = LSD_RE.search(page)
+        if not mfb or not mlsd:
+            raise InstagramDMError(
+                "Instagram session is not logged in or cookies expired. Update cookies from Admin panel -> Cookies."
+            )
+        self._session = session
+        self._cookie_str = cookie_str
+        self._fb = mfb.group(1)
+        self._lsd = mlsd.group(1)
+        self._jz = "2" + str(sum(ord(ch) for ch in self._fb))
+
+    def _gql_locked(self, doc_id, friendly, variables, referer=None):
+        referer = referer or "https://www.instagram.com/direct/inbox/"
+        cookies = cookie_dict(self._cookie_str or "")
+        csrf = cookies.get("csrftoken", "")
+        body = {
+            "doc_id": doc_id,
+            "variables": json.dumps(variables, separators=(",", ":")),
+            "fb_api_req_friendly_name": friendly,
+            "fb_api_caller_class": "RelayModern",
+            "server_timestamps": "true",
+            "fb_dtsg": self._fb,
+            "jazoest": self._jz,
+            "lsd": self._lsd,
+        }
+        headers = {
+            "User-Agent": UA,
+            "Accept": "*/*",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Origin": "https://www.instagram.com",
+            "Referer": referer,
+            "X-CSRFToken": csrf,
+            "X-IG-App-ID": "936619743392459",
+            "X-Requested-With": "XMLHttpRequest",
+            "X-ASBD-ID": "129477",
+            "X-IG-WWW-Claim": "0",
+            "X-FB-LSD": self._lsd,
+            "X-FB-Friendly-Name": friendly,
+            "Sec-Fetch-Site": "same-origin",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Dest": "empty",
+        }
+        try:
+            resp = self._session.post(
+                "https://www.instagram.com/api/graphql",
+                data=body,
+                headers=headers,
+                timeout=REQUEST_TIMEOUT,
+            )
+        except requests.RequestException as exc:
+            raise InstagramDMError(
+                "Instagram request failed: " + type(exc).__name__
+            ) from exc
+        if resp.status_code != 200:
+            if resp.status_code in (401, 403):
+                raise InstagramSessionError("Instagram rejected the session.")
+            if resp.status_code == 429:
+                raise InstagramDMError("Instagram rate-limited the request. Try again later.")
+            raise InstagramDMError(f"Instagram returned HTTP {resp.status_code}.")
+        text = resp.text or ""
+        if text.startswith("for (;;);"):
+            text = text[9:]
+        try:
+            data = json.loads(text)
+        except Exception:
+            raise InstagramSessionError("Instagram returned an unexpected response.")
+        if not isinstance(data, dict):
+            raise InstagramSessionError("Instagram returned an unexpected response.")
+        if data.get("error") or data.get("errors"):
+            code = data.get("error")
+            msg = data.get("errorSummary") or data.get("errorDescription") or ""
+            errors = data.get("errors")
+            if isinstance(errors, list) and errors and isinstance(errors[0], dict):
+                code = errors[0].get("code", code)
+                msg = errors[0].get("summary") or errors[0].get("description") or msg
+            if code in (1357004, 1357054):
+                raise InstagramSessionError("Instagram rejected the session token.")
+            if not msg:
+                msg = "Instagram rejected the request."
+            raise InstagramDMError(str(msg)[:200])
+        return data
+
+    def _gql(self, doc_id, friendly, variables, referer=None):
+        with self._lock:
+            try:
+                self._ensure_session_locked()
+                return self._gql_locked(doc_id, friendly, variables, referer)
+            except InstagramSessionError:
+                self._reset_session_locked()
+                try:
+                    self._ensure_session_locked()
+                    return self._gql_locked(doc_id, friendly, variables, referer)
+                except InstagramSessionError as exc:
+                    raise InstagramDMError(
+                        "Instagram session was rejected. Update cookies from Admin panel -> Cookies."
+                    ) from exc
+
+    def fetch_inbox(self):
+        variables = {
+            "device_id_for_iris_subscription": self._device_id,
+            "__relay_internal__pv__IGDIsProfessionalAccountGKrelayprovider": False,
+            "__relay_internal__pv__IGDPinnedThreadsRenderEnabledGKrelayprovider": True,
+            "__relay_internal__pv__IGDMaxUnreadMessagesCountrelayprovider": 5,
+            "__relay_internal__pv__IGDThreadListActionsEnabledGKrelayprovider": True,
+        }
+        data = self._gql(
+            DM_INBOX_DOC_ID, DM_INBOX_FRIENDLY, variables,
+            "https://www.instagram.com/direct/inbox/",
+        )
+        root = (data.get("data") or {}).get("get_slide_mailbox_for_iris_subscription") or {}
+        edges = ((root.get("threads_by_folder") or {}).get("edges") or [])
+        threads = []
+        for edge in edges:
+            if not isinstance(edge, dict):
+                continue
+            node = edge.get("node") or {}
+            thread = node.get("as_ig_direct_thread") if isinstance(node, dict) else None
+            if not isinstance(thread, dict):
+                thread = node if isinstance(node, dict) and node.get("thread_fbid") else None
+            if not isinstance(thread, dict):
+                continue
+            thread_fbid = str(thread.get("thread_fbid") or thread.get("id") or "")
+            if not thread_fbid:
+                continue
+            users = [u for u in (thread.get("users") or []) if isinstance(u, dict)]
+            usernames = []
+            for u in users:
+                name = u.get("username")
+                if name and name not in usernames:
+                    usernames.append(str(name))
+            title = str(thread.get("thread_title") or (usernames[0] if usernames else "Chat"))
+            slide_edges = ((thread.get("slide_messages") or {}).get("edges") or [])
+            last = {}
+            if slide_edges and isinstance(slide_edges[0], dict):
+                last = slide_edges[0].get("node") or {}
+            preview = ""
+            if isinstance(last, dict):
+                preview = last.get("igd_snippet") or last.get("text_body") or ""
+                if not preview:
+                    content = last.get("content") if isinstance(last.get("content"), dict) else {}
+                    preview = _dm_content_label(last.get("content_type"), str(content.get("xma_text_body") or ""))
+                if preview:
+                    preview = str(preview).replace("\n", " ").strip()
+            ts = _dm_int(
+                (last.get("timestamp_ms") if isinstance(last, dict) else 0)
+                or thread.get("last_activity_timestamp_ms")
+            )
+            threads.append(
+                {
+                    "thread_fbid": thread_fbid,
+                    "thread_igid": str(thread.get("id") or thread_fbid),
+                    "title": title,
+                    "usernames": usernames,
+                    "is_group": bool(thread.get("is_group")),
+                    "preview": preview,
+                    "timestamp_ms": ts,
+                    "marked_unread": bool(thread.get("marked_as_unread")),
+                }
+            )
+        threads.sort(key=lambda t: t["timestamp_ms"], reverse=True)
+        return threads
+
+    def fetch_thread(self, thread_fbid):
+        thread_fbid = str(thread_fbid)
+        variables = {
+            "min_uq_seq_id": None,
+            "thread_fbid": thread_fbid,
+            "__relay_internal__pv__IGDEnableOffMsysChatThemesQErelayprovider": False,
+            "__relay_internal__pv__IGDInitialMessagePageCountrelayprovider": 20,
+            "__relay_internal__pv__IGDStoryReplyGroupingEnabledrelayprovider": False,
+            "__relay_internal__pv__IGDHideSeenWhenReadReceiptsOffGKrelayprovider": False,
+            "__relay_internal__pv__IGDSafetyNoticesWebEnabledrelayprovider": True,
+        }
+        data = self._gql(
+            DM_THREAD_DOC_ID, DM_THREAD_FRIENDLY, variables,
+            f"https://www.instagram.com/direct/t/{thread_fbid}/",
+        )
+        holder = (data.get("data") or {}).get("get_slide_thread_nullable") or {}
+        thread = holder.get("as_ig_direct_thread") if isinstance(holder, dict) else None
+        if not isinstance(thread, dict):
+            raise InstagramDMError("That chat could not be found.")
+
+        viewer = thread.get("viewer") if isinstance(thread.get("viewer"), dict) else {}
+        viewer_username = str(viewer.get("username") or "")
+        viewer_fbid = str(viewer.get("interop_messaging_user_fbid") or "")
+        if viewer_username:
+            self._viewer_username = viewer_username
+        users = [u for u in (thread.get("users") or []) if isinstance(u, dict)]
+        usernames = []
+        fbid_to_username = {}
+        for u in users:
+            name = str(u.get("username") or "")
+            if name and name not in usernames:
+                usernames.append(name)
+            fb = str(u.get("interop_messaging_user_fbid") or "")
+            if fb and name:
+                fbid_to_username[fb] = name
+        if viewer_fbid and viewer_username:
+            fbid_to_username[viewer_fbid] = viewer_username
+
+        messages = []
+        edge_list = ((thread.get("slide_messages") or {}).get("edges") or [])
+        for edge in reversed(edge_list):
+            if not isinstance(edge, dict):
+                continue
+            node = edge.get("node") or {}
+            if not isinstance(node, dict):
+                continue
+            sender = node.get("sender") if isinstance(node.get("sender"), dict) else {}
+            sender_username = ""
+            user_dict = sender.get("user_dict") if isinstance(sender.get("user_dict"), dict) else {}
+            if user_dict.get("username"):
+                sender_username = str(user_dict.get("username"))
+            if not sender_username and sender.get("name"):
+                sender_username = str(sender.get("name"))
+            sender_fbid = str(node.get("sender_fbid") or "")
+            if not sender_username:
+                sender_username = fbid_to_username.get(sender_fbid, "")
+            is_self = (
+                (viewer_fbid and sender_fbid == viewer_fbid)
+                or (viewer_username and sender_username == viewer_username)
+            )
+            if is_self:
+                label = "You"
+            elif sender_username:
+                label = "@" + sender_username
+            else:
+                label = "Instagram user"
+
+            content_type = str(node.get("content_type") or "TEXT")
+            text = str(node.get("text_body") or "")
+            if not text:
+                content = node.get("content") if isinstance(node.get("content"), dict) else {}
+                for key in ("xma_text_body", "title", "subtitle"):
+                    if content.get(key):
+                        text = str(content.get(key))
+                        break
+            text = _dm_content_label(content_type, text.strip())
+            messages.append(
+                {
+                    "id": str(node.get("message_id") or node.get("id") or ""),
+                    "label": label,
+                    "username": sender_username,
+                    "is_self": bool(is_self),
+                    "text": text,
+                    "content_type": content_type,
+                    "timestamp_ms": _dm_int(node.get("timestamp_ms")),
+                }
+            )
+        title = str(thread.get("thread_title") or (usernames[0] if usernames else "Chat"))
+        return {
+            "thread_fbid": str(thread.get("thread_fbid") or thread_fbid),
+            "thread_igid": str(thread.get("id") or thread_fbid),
+            "title": title,
+            "usernames": usernames,
+            "is_group": bool(thread.get("is_group")),
+            "viewer_username": viewer_username,
+            "messages": messages,
+        }
+
+    def send_text(self, thread_igid, text):
+        thread_igid = str(thread_igid)
+        text = str(text)
+        offline_id = str(int(time.time() * 1000)) + str(secrets.randbelow(10**6)).zfill(6)
+        variables = {
+            "ig_thread_igid": thread_igid,
+            "offline_threading_id": offline_id,
+            "recipient_igids": None,
+            "replied_to_client_context": None,
+            "replied_to_item_id": None,
+            "reply_to_message_id": None,
+            "sampled": None,
+            "text": {"sensitive_string_value": text},
+            "mentions": [],
+            "mentioned_user_ids": [],
+            "commands": None,
+            "forwarded_from_thread_id": None,
+            "is_forwarded_from_own_message": None,
+            "send_attribution": "igd_web_chat_tab:in_thread",
+        }
+        data = self._gql(
+            DM_SEND_DOC_ID, DM_SEND_FRIENDLY, variables,
+            f"https://www.instagram.com/direct/t/{thread_igid}/",
+        )
+        result = (
+            (data.get("data") or {}).get("xig_direct_text_send_with_slide_messaging_response")
+            or {}
+        )
+        if not isinstance(result, dict) or not result.get("message_id"):
+            raise InstagramDMError("Instagram did not confirm the message.")
+        return result
+
+
+DM_CLIENT = InstagramDMClient()
+
+
+def dm_error_text(exc):
+    return panel(
+        "INSTAGRAM DMs",
+        [("ERROR", short(str(exc), 220))],
+        "Check the Instagram cookies or try again.",
+    )
+
+
+def dm_inbox_text(threads, page=0):
+    total = len(threads)
+    pages = max(1, (total + DM_PAGE_SIZE - 1) // DM_PAGE_SIZE)
+    return panel(
+        "INSTAGRAM DMs",
+        [
+            ("CHATS", total),
+            ("PAGE", f"{page + 1} / {pages}"),
+        ],
+        "Choose a chat to read messages and reply. Use Refresh to load new replies.",
+    )
+
+
+def dm_inbox_keyboard(threads, page=0):
+    rows = []
+    start = page * DM_PAGE_SIZE
+    chunk = threads[start:start + DM_PAGE_SIZE]
+    for thread in chunk:
+        usernames = thread.get("usernames") or []
+        title = thread.get("title") or "Chat"
+        if usernames:
+            label = "@" + usernames[0]
+            if len(usernames) > 1:
+                label += f" +{len(usernames) - 1}"
+            if title and title not in usernames and not title.startswith("Instagram User"):
+                label += f" · {title}"
+        else:
+            label = title
+        if thread.get("marked_unread"):
+            label = "• " + label
+        if len(label) > 48:
+            label = label[:45] + "..."
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    label,
+                    callback_data=f"dm:open:{thread['thread_fbid']}",
+                )
+            ]
+        )
+    pages = max(1, (len(threads) + DM_PAGE_SIZE - 1) // DM_PAGE_SIZE)
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("Prev", callback_data=f"dm:inbox:{page - 1}"))
+    if page + 1 < pages:
+        nav.append(InlineKeyboardButton("Next", callback_data=f"dm:inbox:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append(
+        [
+            InlineKeyboardButton("Refresh", callback_data=f"dm:inbox:{page}"),
+            InlineKeyboardButton("Back", callback_data="admin"),
+        ]
+    )
+    return InlineKeyboardMarkup(rows)
+
+
+def dm_thread_text(thread, note=None):
+    usernames = thread.get("usernames") or []
+    title = thread.get("title") or "Chat"
+    kind = "GROUP" if thread.get("is_group") else "CHAT"
+    lines = [
+        brand_header(),
+        "",
+        f"<b>{esc(title)}</b>",
+    ]
+    if usernames:
+        lines.append("<i>" + esc(" ".join("@" + u for u in usernames[:5])) + "</i>")
+    lines.append(f"<i>{kind}</i>")
+    if note:
+        lines.append(f"<i>{esc(note)}</i>")
+    lines.append("")
+
+    messages = thread.get("messages") or []
+    if not messages:
+        lines.append("No messages in this chat yet.")
+    else:
+        chosen = []
+        size = 0
+        for msg in reversed(messages):
+            block = (
+                f"<b>{esc(msg['label'])}</b>  "
+                f"<i>{esc(fmt_dm_time(msg['timestamp_ms']))}</i>\n"
+                f"{esc(short(msg['text'], 600))}"
+            )
+            if chosen and size + len(block) > 3000:
+                break
+            chosen.append(block)
+            size += len(block) + 2
+            if len(chosen) >= DM_MAX_MESSAGES:
+                break
+        chosen.reverse()
+        if len(chosen) < len(messages):
+            lines.append(f"<i>Showing last {len(chosen)} of {len(messages)} messages</i>")
+            lines.append("")
+        lines.append("\n\n".join(chosen))
+    return "\n".join(lines)
+
+
+def dm_thread_keyboard(thread):
+    tid = thread.get("thread_fbid") or ""
+    igid = thread.get("thread_igid") or tid
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    "Send message",
+                    callback_data=f"dm:send:{tid}:{igid}",
+                )
+            ],
+            [
+                InlineKeyboardButton("Refresh", callback_data=f"dm:open:{tid}"),
+                InlineKeyboardButton("All chats", callback_data="dm:inbox"),
+            ],
+            [InlineKeyboardButton("Home", callback_data="home")],
+        ]
+    )
+
+
+def dm_loading_kb():
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton("Back", callback_data="dm:inbox")]]
+    )
+
+
+# ---------------------------------------------------------------------------
 # Handlers
 # ---------------------------------------------------------------------------
 
@@ -1814,6 +2365,7 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "inv_duration",
         "awaiting_complaint",
         "awaiting_review_comment",
+        "dm_pending",
     ):
         context.user_data.pop(key, None)
     user = update.effective_user
@@ -1851,6 +2403,42 @@ async def cmd_cookies(update: Update, context: ContextTypes.DEFAULT_TYPE):
         cookies_text(),
         parse_mode=ParseMode.HTML,
         reply_markup=cookies_keyboard(),
+    )
+
+
+async def cmd_dm(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not is_admin(user):
+        await update.message.reply_text(
+            admin_only_text(),
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    context.user_data.pop("dm_pending", None)
+    progress = await update.message.reply_text(
+        panel("INSTAGRAM DMs", [("STATUS", "LOADING")], "Fetching chats..."),
+        parse_mode=ParseMode.HTML,
+    )
+    try:
+        threads = await asyncio.to_thread(DM_CLIENT.fetch_inbox)
+    except Exception as exc:
+        if not isinstance(exc, InstagramDMError):
+            log.exception("dm inbox failed")
+        await progress.edit_text(
+            dm_error_text(exc),
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton("Retry", callback_data="dm:inbox")],
+                    [InlineKeyboardButton("Admin panel", callback_data="admin")],
+                ]
+            ),
+        )
+        return
+    await progress.edit_text(
+        dm_inbox_text(threads, 0),
+        parse_mode=ParseMode.HTML,
+        reply_markup=dm_inbox_keyboard(threads, 0),
     )
 
 
@@ -1925,6 +2513,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     admin_only = (
         data in ("admin", "cookies", "cookie_change")
         or data.startswith("adm:")
+        or data.startswith("dm:")
     )
     if admin_only and not is_admin(user):
         try:
@@ -1955,6 +2544,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "admin_state",
                 "awaiting_complaint",
                 "awaiting_review_comment",
+                "dm_pending",
             ):
                 context.user_data.pop(key, None)
             touch_user(user)
@@ -2048,6 +2638,108 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     "Required: <code>sessionid</code>, <code>csrftoken</code>, <code>ds_user_id</code>"
                 ),
                 parse_mode=ParseMode.HTML,
+            )
+        elif data == "dm:inbox" or data.startswith("dm:inbox:"):
+            page = 0
+            if data.startswith("dm:inbox:"):
+                try:
+                    page = int(data.split(":", 2)[2])
+                except ValueError:
+                    page = 0
+            page = max(0, page)
+            context.user_data.pop("dm_pending", None)
+            await edit(
+                panel("INSTAGRAM DMs", [("STATUS", "LOADING")], "Fetching chats...")
+            )
+            try:
+                threads = await asyncio.to_thread(DM_CLIENT.fetch_inbox)
+            except Exception as exc:
+                if not isinstance(exc, InstagramDMError):
+                    log.exception("dm inbox failed")
+                await edit(
+                    dm_error_text(exc),
+                    InlineKeyboardMarkup(
+                        [
+                            [InlineKeyboardButton("Retry", callback_data="dm:inbox")],
+                            [InlineKeyboardButton("Admin panel", callback_data="admin")],
+                        ]
+                    ),
+                )
+                return
+            pages = max(1, (len(threads) + DM_PAGE_SIZE - 1) // DM_PAGE_SIZE)
+            if page >= pages:
+                page = pages - 1
+            await edit(
+                dm_inbox_text(threads, page),
+                dm_inbox_keyboard(threads, page),
+            )
+        elif data.startswith("dm:open:"):
+            thread_fbid = data.split(":", 2)[2]
+            if not thread_fbid:
+                await edit(admin_panel_text(), admin_panel_keyboard())
+                return
+            context.user_data.pop("dm_pending", None)
+            await edit(
+                panel("INSTAGRAM DM", [("STATUS", "LOADING")], "Loading conversation...")
+            )
+            try:
+                thread = await asyncio.to_thread(DM_CLIENT.fetch_thread, thread_fbid)
+            except Exception as exc:
+                if not isinstance(exc, InstagramDMError):
+                    log.exception("dm thread failed")
+                await edit(
+                    dm_error_text(exc),
+                    InlineKeyboardMarkup(
+                        [
+                            [
+                                InlineKeyboardButton(
+                                    "Retry", callback_data=f"dm:open:{thread_fbid}"
+                                )
+                            ],
+                            [InlineKeyboardButton("All chats", callback_data="dm:inbox")],
+                        ]
+                    ),
+                )
+                return
+            context.user_data["dm_target"] = {
+                "thread_fbid": thread["thread_fbid"],
+                "thread_igid": thread["thread_igid"],
+                "title": thread["title"],
+            }
+            await edit(dm_thread_text(thread), dm_thread_keyboard(thread))
+        elif data.startswith("dm:send:"):
+            parts = data.split(":")
+            if len(parts) < 3 or not parts[2]:
+                await edit(admin_panel_text(), admin_panel_keyboard())
+                return
+            thread_fbid = parts[2]
+            thread_igid = parts[3] if len(parts) > 3 and parts[3] else thread_fbid
+            target = context.user_data.get("dm_target") or {}
+            title = (
+                target.get("title")
+                if target.get("thread_fbid") == thread_fbid
+                else thread_fbid
+            ) or thread_fbid
+            context.user_data["dm_pending"] = {
+                "thread_fbid": thread_fbid,
+                "thread_igid": thread_igid,
+                "title": title,
+            }
+            await edit(
+                panel(
+                    "SEND MESSAGE",
+                    [("CHAT", title), ("INPUT", "1-1000 characters")],
+                    "Send the message as text. Use /cancel to stop.",
+                ),
+                InlineKeyboardMarkup(
+                    [
+                        [
+                            InlineKeyboardButton(
+                                "Cancel", callback_data=f"dm:open:{thread_fbid}"
+                            )
+                        ]
+                    ]
+                ),
             )
         elif data == "adm:invite":
             context.user_data.pop("admin_state", None)
@@ -2336,6 +3028,89 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     touch_user(user)
 
+    if context.user_data.get("dm_pending"):
+        pending = context.user_data.get("dm_pending") or {}
+        if not is_admin(user):
+            context.user_data.pop("dm_pending", None)
+        else:
+            if len(text) > 1000:
+                await update.message.reply_text(
+                    panel(
+                        "SEND MESSAGE",
+                        [("LENGTH", "1-1000 characters")],
+                        "Message is too long. Send a shorter message.",
+                    ),
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+            context.user_data.pop("dm_pending", None)
+            thread_fbid = str(pending.get("thread_fbid") or "")
+            thread_igid = str(pending.get("thread_igid") or thread_fbid)
+            title = pending.get("title") or thread_fbid
+            progress = await update.message.reply_text(
+                panel(
+                    "SENDING MESSAGE",
+                    [("CHAT", title)],
+                    "Delivering your message.",
+                ),
+                parse_mode=ParseMode.HTML,
+            )
+            try:
+                await asyncio.to_thread(DM_CLIENT.send_text, thread_igid, text)
+            except Exception as exc:
+                if not isinstance(exc, InstagramDMError):
+                    log.exception("dm send failed")
+                await progress.edit_text(
+                    dm_error_text(exc),
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=InlineKeyboardMarkup(
+                        [
+                            [
+                                InlineKeyboardButton(
+                                    "Back to chat",
+                                    callback_data=f"dm:open:{thread_fbid}",
+                                )
+                            ],
+                            [InlineKeyboardButton("All chats", callback_data="dm:inbox")],
+                        ]
+                    ),
+                )
+                return
+            try:
+                thread = await asyncio.to_thread(DM_CLIENT.fetch_thread, thread_fbid)
+                context.user_data["dm_target"] = {
+                    "thread_fbid": thread["thread_fbid"],
+                    "thread_igid": thread["thread_igid"],
+                    "title": thread["title"],
+                }
+                await progress.edit_text(
+                    dm_thread_text(thread, note="Message sent."),
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=dm_thread_keyboard(thread),
+                )
+            except Exception:
+                log.exception("dm refresh failed")
+                await progress.edit_text(
+                    panel(
+                        "MESSAGE SENT",
+                        [("CHAT", title)],
+                        "Open the chat to refresh it.",
+                    ),
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=InlineKeyboardMarkup(
+                        [
+                            [
+                                InlineKeyboardButton(
+                                    "Open chat",
+                                    callback_data=f"dm:open:{thread_fbid}",
+                                )
+                            ],
+                            [InlineKeyboardButton("All chats", callback_data="dm:inbox")],
+                        ]
+                    ),
+                )
+            return
+
     if context.user_data.get("awaiting_complaint"):
         if len(text) < 5 or len(text) > 1000:
             await update.message.reply_text(
@@ -2512,6 +3287,7 @@ def build_application(webhook=False):
     app.add_handler(CommandHandler("cancel", cmd_cancel))
     app.add_handler(CommandHandler("admin", cmd_admin))
     app.add_handler(CommandHandler("cookies", cmd_cookies))
+    app.add_handler(CommandHandler("dm", cmd_dm))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
