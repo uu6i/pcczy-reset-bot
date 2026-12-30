@@ -1,0 +1,26 @@
+services:
+  - type: web
+    name: pcczy-reset-bot
+    runtime: python
+    plan: free
+    region: oregon
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn ig_reset_webhook:app --bind 0.0.0.0:$PORT --workers 1 --threads 8 --timeout 120
+    healthCheckPath: /health
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: WEBHOOK_SECRET
+        sync: false
+      - key: STATE_GITHUB_TOKEN
+        sync: false
+      - key: STATE_GITHUB_REPO
+        value: uu6i/pcczy-reset-bot-state
+      - key: STATE_GITHUB_PATH
+        value: ig_reset_data.json
+      - key: SELF_PING_INTERVAL
+        value: "600"
+      - key: ADMIN_ID
+        value: "8605542364"
+      - key: PYTHON_VERSION
+        value: "3.14.0"

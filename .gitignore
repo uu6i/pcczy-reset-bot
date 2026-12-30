@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+ig_reset_data.json
+*.log
+*.pid
+.env
+tokens.txt
