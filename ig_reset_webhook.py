@@ -1,6 +1,5 @@
 """
 Flask webhook entrypoint for Render deployment.
-Run bot in main thread, Flask in background thread.
 """
 
 import asyncio
@@ -24,56 +23,15 @@ logging.basicConfig(
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 
-# Initialize bot FIRST, before Flask
-logging.info("=== Initializing bot in main thread ===")
-botmod.load_store()
-logging.info("State loaded")
-try:
-    botmod.start_monitor_scheduler()
-    logging.info("Monitor scheduler started")
-except Exception:
-    logging.exception("Monitor scheduler failed")
-
-application = botmod.build_application(webhook=True)
-logging.info("Telegram application built")
-
-_loop = asyncio.new_event_loop()
-asyncio.set_event_loop(_loop)
-logging.info("Event loop created in main thread")
-
-# Initialize and start the bot
-_loop.run_until_complete(application.initialize())
-logging.info("Telegram application initialized")
-_loop.run_until_complete(application.start())
-logging.info("Telegram application started")
-
-# Keepalive
-async def _keepalive():
-    while True:
-        await asyncio.sleep(60)
-
-_loop.create_task(_keepalive())
-logging.info("Bot fully initialized and ready")
-
-# Now create Flask app
 app = Flask(__name__)
 
-
-def _run_flask():
-    """Run Flask in a separate thread."""
-    port = int(os.environ.get("PORT", "8080"))
-    # Use waitress or simple server for production
-    from werkzeug.serving import run_simple
-    run_simple("0.0.0.0", port, app, threaded=True, use_reloader=False)
-
-
-# Start Flask in background thread
-_flask_thread = threading.Thread(target=_run_flask, daemon=True, name="flask-server")
-_flask_thread.start()
-logging.info("Flask server thread started")
-
-# Give Flask a moment to start
-time.sleep(1)
+# Global state
+_application = None
+_loop = None
+_loop_thread = None
+_init_error = None
+_loop_error = None
+_init_done = threading.Event()
 
 
 def _ping_target():
@@ -109,33 +67,70 @@ def start_ping_thread():
         logging.exception("Failed to start ping thread")
 
 
+async def _keepalive():
+    while True:
+        await asyncio.sleep(60)
+
+
+def _bg_worker():
+    """Background thread that owns the asyncio loop and bot lifecycle."""
+    global _application, _loop, _loop_error, _init_error
+    try:
+        logging.info("Background worker: loading state...")
+        botmod.load_store()
+        try:
+            botmod.start_monitor_scheduler()
+        except Exception:
+            logging.exception("Monitor scheduler failed")
+        
+        application = botmod.build_application(webhook=True)
+        
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        _loop = loop
+        
+        logging.info("Background worker: initializing bot...")
+        loop.run_until_complete(application.initialize())
+        loop.run_until_complete(application.start())
+        
+        loop.create_task(_keepalive())
+        
+        _application = application
+        _init_done.set()
+        logging.info("Background worker: bot ready, entering run_forever")
+        
+        loop.run_forever()
+        logging.warning("Background worker: run_forever exited")
+        
+    except BaseException as exc:
+        _loop_error = exc
+        _init_error = exc
+        logging.exception("Background worker CRASHED")
+    finally:
+        _init_done.clear()
+        if _loop:
+            try:
+                _loop.stop()
+                _loop.close()
+            except Exception:
+                pass
+        _loop = None
+
+
+# Start background worker thread
+_loop_thread = threading.Thread(target=_bg_worker, daemon=True, name="tg-bot-worker")
+_loop_thread.start()
+
+# Start ping thread
 start_ping_thread()
 
 
-# Run the event loop in the MAIN thread (this blocks forever)
-# Gunicorn will manage this process
-def main():
-    logging.info("Entering main event loop...")
-    try:
-        _loop.run_forever()
-    except KeyboardInterrupt:
-        logging.info("Shutdown signal received")
-    except Exception:
-        logging.exception("Event loop crashed")
-    finally:
-        _loop.stop()
-        _loop.close()
-
-
-# For gunicorn: we need to expose the Flask app and run the loop
-# But gunicorn expects to manage the process. So we run the loop here.
-if __name__ == "__main__":
-    main()
-else:
-    # When imported by gunicorn, start the loop in a thread
-    _loop_thread = threading.Thread(target=_loop.run_forever, daemon=True, name="tg-event-loop")
-    _loop_thread.start()
-    logging.info("Event loop thread started for gunicorn")
+def ensure_application():
+    if not _init_done.wait(timeout=30):
+        if _loop_error:
+            raise _loop_error
+        raise RuntimeError("Timed out waiting for bot initialization")
+    return _application, _loop
 
 
 @app.route("/health", methods=["GET"])
@@ -145,15 +140,20 @@ def health():
 
 @app.route("/ready", methods=["GET"])
 def ready():
-    return jsonify({"ok": True, "initialized": True})
+    return jsonify({
+        "ok": _init_done.is_set(),
+        "initialized": _application is not None,
+    })
 
 
 @app.route("/debug", methods=["GET"])
 def debug():
     return jsonify({
         "ok": True,
-        "main_loop_running": _loop_thread.is_alive() if '_loop_thread' in globals() else "main",
-        "flask_thread_alive": _flask_thread.is_alive(),
+        "worker_alive": _loop_thread.is_alive(),
+        "init_done": _init_done.is_set(),
+        "app_ready": _application is not None,
+        "loop_error": str(_loop_error) if _loop_error else None,
     })
 
 
@@ -166,12 +166,20 @@ def webhook(secret):
     if not isinstance(data, dict):
         return "bad request", 400
     try:
+        application, loop = ensure_application()
         update = Update.de_json(data, application.bot)
         future = asyncio.run_coroutine_threadsafe(
-            application.process_update(update), _loop
+            application.process_update(update), loop
         )
         future.result(timeout=60)
         return "ok", 200
     except Exception as exc:
-        logging.exception("Webhook processing failed: %s", type(exc).__name__)
+        logging.exception("Webhook failed: %s", type(exc).__name__)
         return "error", 500
+
+
+if __name__ == "__main__":
+    # For local testing: wait for init then run Flask
+    _init_done.wait(timeout=30)
+    port = int(os.environ.get("PORT", "8080"))
+    app.run(host="0.0.0.0", port=port)
