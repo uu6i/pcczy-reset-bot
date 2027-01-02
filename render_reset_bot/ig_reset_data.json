@@ -1,0 +1,308 @@
+{
+  "cookies": "ig_did=330469C2-6BCE-4ADA-85EE-094215953093; datr=oBw1a1n3S0EEb-G9PAeAz_k6; dpr=3; mid=azUcoAABAAEvupe26GK6d3jFtppc; csrftoken=19qWCnA8YhWw0fjThyI2sJ263dPFDjwC; ds_user_id=23777629460; sessionid=23777629460%3A4TftPyuKgXjeka%3A7%3AAYmTXzlmniXgmY2IFFVXF-UC7SDFyl62UhwEbPQrDg; rur=VCN%2C23777629460%2C1799852590%3A01ff50feef954b89d9593cdaa60ee67fbc99fd75efe087f5e720bd0483d9740845b9851b; wd=360x635",
+  "cookies_updated": "30 Dec 2026, 20:33",
+  "cookies_status": "verified",
+  "admins": [
+    8605542364
+  ],
+  "invites": {
+    "IG-335B-3JP6": {
+      "code": "IG-335B-3JP6",
+      "duration_hours": 24,
+      "uses": 5,
+      "created_at": 1798513879,
+      "created_by": 8605542364,
+      "redeemed_by": 8144393074,
+      "redeemed_at": 1798514050,
+      "revoked": false
+    },
+    "IG-9LFL-FFYE": {
+      "code": "IG-9LFL-FFYE",
+      "duration_hours": 24,
+      "uses": 50,
+      "created_at": 1798514096,
+      "created_by": 8605542364,
+      "redeemed_by": 8709914725,
+      "redeemed_at": 1798514148,
+      "revoked": false
+    },
+    "IG-9CAC-MZTP": {
+      "code": "IG-9CAC-MZTP",
+      "duration_hours": 24,
+      "uses": 50,
+      "created_at": 1798514116,
+      "created_by": 8605542364,
+      "redeemed_by": null,
+      "redeemed_at": null,
+      "revoked": true
+    },
+    "IG-VE58-FJTQ": {
+      "code": "IG-VE58-FJTQ",
+      "duration_hours": 24,
+      "uses": 5,
+      "created_at": 1798515482,
+      "created_by": 8605542364,
+      "redeemed_by": 8709914725,
+      "redeemed_at": 1798515533,
+      "revoked": false
+    },
+    "IG-W2Q3-VFMV": {
+      "code": "IG-W2Q3-VFMV",
+      "duration_hours": 24,
+      "uses": 10,
+      "created_at": 1798520620,
+      "created_by": 8605542364,
+      "redeemed_by": 8092474480,
+      "redeemed_at": 1798520742,
+      "revoked": false
+    },
+    "IG-55JQ-3TB3": {
+      "code": "IG-55JQ-3TB3",
+      "duration_hours": 24,
+      "uses": 25,
+      "created_at": 1798521423,
+      "created_by": 8605542364,
+      "redeemed_by": null,
+      "redeemed_at": null,
+      "revoked": true
+    },
+    "IG-ZJSQ-26H3": {
+      "code": "IG-ZJSQ-26H3",
+      "duration_hours": 24,
+      "uses": 10,
+      "created_at": 1798525708,
+      "created_by": 8605542364,
+      "redeemed_by": 8619492543,
+      "redeemed_at": 1798533573,
+      "revoked": false
+    },
+    "IG-G37K-MPM6": {
+      "code": "IG-G37K-MPM6",
+      "duration_hours": 24,
+      "uses": 25,
+      "created_at": 1798533637,
+      "created_by": 8605542364,
+      "redeemed_by": null,
+      "redeemed_at": null,
+      "revoked": true
+    },
+    "IG-SPWK-BDHF": {
+      "code": "IG-SPWK-BDHF",
+      "duration_hours": 24,
+      "uses": 25,
+      "created_at": 1798533938,
+      "created_by": 8605542364,
+      "redeemed_by": null,
+      "redeemed_at": null,
+      "revoked": false
+    }
+  },
+  "users": {
+    "8144393074": {
+      "first_seen": 1798513842,
+      "username": "fkumc",
+      "expires_at": 1798600450,
+      "uses_left": 5,
+      "total_uses": 5,
+      "invite": "IG-335B-3JP6"
+    },
+    "5824559642": {
+      "first_seen": 1798513850,
+      "username": "Sucksmeta"
+    },
+    "8709914725": {
+      "first_seen": 1798513951,
+      "username": "DamnItsXyrox",
+      "expires_at": 1798601933,
+      "uses_left": 43,
+      "total_uses": 52,
+      "invite": "IG-VE58-FJTQ",
+      "history": [
+        {
+          "t": 1798526732,
+          "account": "ihtiyranorboev@gmail.com",
+          "status": "ok"
+        },
+        {
+          "t": 1798527016,
+          "account": "ashleyfloresbriones@gmail.com",
+          "status": "not_found"
+        },
+        {
+          "t": 1798527286,
+          "account": "miltoncesarsalinasramos@gmail.com",
+          "status": "ok"
+        },
+        {
+          "t": 1798527316,
+          "account": "alainenails.18@gmail.com",
+          "status": "ok"
+        },
+        {
+          "t": 1798527353,
+          "account": "chiefsealthbowling@gmail.com",
+          "status": "error"
+        },
+        {
+          "t": 1798533605,
+          "account": "nawid.raziqyaar7878@gmail.com",
+          "status": "invalid_cookies"
+        },
+        {
+          "t": 1798533897,
+          "account": "nawid.raziqyaar7878@gmail.com",
+          "status": "ok"
+        },
+        {
+          "t": 1798540260,
+          "account": "hanjayasari@gmail.com",
+          "status": "ok"
+        }
+      ],
+      "last_reset": 1798540260
+    },
+    "7651659029": {
+      "first_seen": 1798515544,
+      "username": "Ilostalone"
+    },
+    "7702057517": {
+      "first_seen": 1798517694
+    },
+    "8619492543": {
+      "first_seen": 1798517695,
+      "username": "Beastnfts",
+      "expires_at": 1798619973,
+      "uses_left": 10,
+      "total_uses": 10,
+      "invite": "IG-ZJSQ-26H3"
+    },
+    "8281412626": {
+      "first_seen": 1798517885,
+      "username": "lost_Krishna"
+    },
+    "8092474480": {
+      "first_seen": 1798520676,
+      "username": "naviaxiss",
+      "expires_at": 1798607142,
+      "uses_left": 4,
+      "total_uses": 10,
+      "invite": "IG-W2Q3-VFMV",
+      "history": [
+        {
+          "t": 1798520907,
+          "account": "lockstoddy@gmail.com",
+          "status": "not_found"
+        },
+        {
+          "t": 1798521077,
+          "account": "poojasane132@gmail.com",
+          "status": "ok"
+        },
+        {
+          "t": 1798521350,
+          "account": "hdalbarqy77709@gmail.com",
+          "status": "not_found"
+        },
+        {
+          "t": 1798521370,
+          "account": "hdalbarqy77709",
+          "status": "error"
+        },
+        {
+          "t": 1798521462,
+          "account": "gharardaram",
+          "status": "not_found"
+        },
+        {
+          "t": 1798521484,
+          "account": "zufrakhan404",
+          "status": "not_found"
+        }
+      ],
+      "last_reset": 1798521484
+    },
+    "1017838545": {
+      "first_seen": 1798526253,
+      "username": "zuxvz"
+    },
+    "6862614141": {
+      "first_seen": 1798533848,
+      "username": "sattu_eraa"
+    }
+  },
+  "reviews": {
+    "8144393074": {
+      "created_at": 1798518816,
+      "username": "fkumc",
+      "rating": "up",
+      "updated_at": 1798518816
+    },
+    "8605542364": {
+      "created_at": 1798519017,
+      "username": "cummingniggas",
+      "rating": "up",
+      "updated_at": 1798527920
+    },
+    "8092474480": {
+      "created_at": 1798521059,
+      "username": "naviaxiss",
+      "rating": "up",
+      "updated_at": 1798521378
+    },
+    "8709914725": {
+      "created_at": 1798526716,
+      "username": "DamnItsXyrox",
+      "rating": "down",
+      "updated_at": 1798527005
+    }
+  },
+  "complaints": {},
+  "stats": {
+    "resets_total": 22,
+    "resets_ok": 10,
+    "resets_rate_limited": 0,
+    "resets_not_found": 7,
+    "resets_gated": 0,
+    "resets_invalid_cookies": 2,
+    "resets_error": 3
+  },
+  "monitor": {
+    "version": 1,
+    "global": {
+      "paused": false,
+      "default_interval": 60,
+      "default_user_limit": 3,
+      "provider_min_interval": 20,
+      "rate_limit_until": 0,
+      "backoff_seconds": 0
+    },
+    "accounts": {},
+    "history": {},
+    "users": {},
+    "pending_notifications": {},
+    "audit": [],
+    "errors": [],
+    "usage": {
+      "requests_total": 0,
+      "success": 0,
+      "failures": 0,
+      "rate_limited": 0,
+      "last_request_at": 0,
+      "last_success_at": 0,
+      "by_day": {}
+    },
+    "service": {
+      "started_at": 1798634948,
+      "last_tick": 1798634948,
+      "last_success": 0,
+      "last_error": "",
+      "last_error_at": 0,
+      "status": "operational",
+      "checks_total": 0,
+      "checks_failed": 0,
+      "rate_limit_until": 0,
+      "consecutive_failures": 0,
+      "last_local_flush": 1798634948
+    }
+  }
+}

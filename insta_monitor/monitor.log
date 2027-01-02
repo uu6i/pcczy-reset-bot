@@ -1,0 +1,43 @@
+2026-12-27 12:56:02,361 INFO monitor engine started
+2026-12-27 12:56:03,507 INFO telegram bot polling started
+2026-12-27 17:59:11,303 INFO monitor engine started
+2026-12-27 17:59:12,304 INFO telegram bot polling started
+2026-12-27 18:00:52,576 ERROR update handling failed
+Traceback (most recent call last):
+  File "/data/user/0/ai.antigem/files/home/projects/insta_monitor/profile_monitor.py", line 1319, in run
+    self._handle_update(upd)
+    ~~~~~~~~~~~~~~~~~~~^^^^^
+  File "/data/user/0/ai.antigem/files/home/projects/insta_monitor/profile_monitor.py", line 1352, in _handle_update
+    handler(chat, msg, args, arg_text)
+    ~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/data/user/0/ai.antigem/files/home/projects/insta_monitor/profile_monitor.py", line 1788, in _cmd_setgif
+    cur = self.gif_url()
+TypeError: TelegramBot.gif_url() missing 1 required positional argument: 'chat_id'
+2026-12-27 18:00:58,186 ERROR update handling failed
+Traceback (most recent call last):
+  File "/data/user/0/ai.antigem/files/home/projects/insta_monitor/profile_monitor.py", line 1319, in run
+    self._handle_update(upd)
+    ~~~~~~~~~~~~~~~~~~~^^^^^
+  File "/data/user/0/ai.antigem/files/home/projects/insta_monitor/profile_monitor.py", line 1352, in _handle_update
+    handler(chat, msg, args, arg_text)
+    ~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/data/user/0/ai.antigem/files/home/projects/insta_monitor/profile_monitor.py", line 1788, in _cmd_setgif
+    cur = self.gif_url()
+TypeError: TelegramBot.gif_url() missing 1 required positional argument: 'chat_id'
+2026-12-27 18:09:33,174 INFO monitor engine started
+2026-12-27 18:09:34,243 INFO telegram bot polling started
+2026-12-27 18:09:34,946 WARNING getUpdates error: {'ok': False, 'error_code': 409, 'description': 'Conflict: terminated by other getUpdates request; make sure that only one bot instance is running'}
+2026-12-27 18:09:38,832 WARNING getUpdates error: {'ok': False, 'error_code': 409, 'description': 'Conflict: terminated by other getUpdates request; make sure that only one bot instance is running'}
+2026-12-27 18:09:57,590 INFO monitor engine started
+2026-12-27 18:09:58,472 INFO telegram bot polling started
+2026-12-27 18:10:13,440 INFO monitor engine started
+2026-12-27 18:10:14,560 INFO telegram bot polling started
+2026-12-27 18:10:15,584 WARNING getUpdates error: {'ok': False, 'error_code': 409, 'description': 'Conflict: terminated by other getUpdates request; make sure that only one bot instance is running'}
+2026-12-27 18:10:19,425 WARNING getUpdates error: {'ok': False, 'error_code': 409, 'description': 'Conflict: terminated by other getUpdates request; make sure that only one bot instance is running'}
+2026-12-27 18:10:23,264 WARNING getUpdates error: {'ok': False, 'error_code': 409, 'description': 'Conflict: terminated by other getUpdates request; make sure that only one bot instance is running'}
+2026-12-27 18:10:35,977 INFO monitor engine started
+2026-12-27 18:10:36,931 INFO telegram bot polling started
+2026-12-27 18:11:23,981 WARNING telegram sendMessage failed: {'ok': False, 'error_code': 400, 'description': 'Bad Request: can\'t parse entities: Unsupported start tag "gif" at byte offset 15'}
+2026-12-27 18:11:43,514 WARNING telegram sendMessage failed: {'ok': False, 'error_code': 400, 'description': 'Bad Request: can\'t parse entities: Unsupported start tag "gif" at byte offset 15'}
+2026-12-27 18:12:53,761 INFO monitor engine started
+2026-12-27 18:12:54,560 INFO telegram bot polling started
