@@ -19,6 +19,7 @@ import uuid
 from pathlib import Path
 
 import requests
+from requests.exceptions import TooManyRedirects
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Update
 
 import monitor_core
@@ -560,6 +561,8 @@ def load_tokens(cookie_str):
             timeout=REQUEST_TIMEOUT,
             allow_redirects=True,
         )
+    except TooManyRedirects:
+        raise CookieError("Instagram redirect loop detected — cookies may be expired or invalid.")
     except requests.RequestException as exc:
         raise CookieError("Network error while verifying cookies") from exc
 
@@ -657,6 +660,12 @@ def reset_account(target, cookie_str):
             headers=headers,
             timeout=REQUEST_TIMEOUT,
         )
+    except TooManyRedirects:
+        return {
+            "status": "invalid_cookies",
+            "message": "Instagram redirect loop detected — cookies may be expired or invalid.",
+            "contact": "",
+        }
     except requests.RequestException as exc:
         return {
             "status": "error",
@@ -746,6 +755,12 @@ def reset_account(target, cookie_str):
             headers=headers,
             timeout=REQUEST_TIMEOUT,
         )
+    except TooManyRedirects:
+        return {
+            "status": "invalid_cookies",
+            "message": "Instagram redirect loop detected — cookies may be expired or invalid.",
+            "contact": "",
+        }
     except requests.RequestException as exc:
         return {
             "status": "error",

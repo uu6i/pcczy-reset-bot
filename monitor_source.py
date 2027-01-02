@@ -14,6 +14,7 @@ import time
 import urllib.parse
 
 import requests
+from requests.exceptions import TooManyRedirects
 
 UA = (
     "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
@@ -151,13 +152,19 @@ class InstagramProfileSource:
             if self._session is None or cookie_str != self._cookie_str:
                 self._session = self._new_session(cookie_str)
                 self._cookie_str = cookie_str
-            return self._session.get(path_url, timeout=REQUEST_TIMEOUT, allow_redirects=True)
+            try:
+                return self._session.get(path_url, timeout=REQUEST_TIMEOUT, allow_redirects=True)
+            except TooManyRedirects:
+                # Session likely expired, force new session on next call
+                self._session = None
+                self._cookie_str = ""
+                raise
 
     def _fetch_embed(self, username):
         """Best-effort public embed page. Returns (verified, visibility, observed)."""
         try:
             resp = self._get(f"https://www.instagram.com/{urllib.parse.quote(username)}/embed/")
-        except requests.RequestException:
+        except (requests.RequestException, TooManyRedirects):
             return None, None, False
         if resp.status_code != 200:
             return None, None, False
@@ -278,6 +285,13 @@ class InstagramProfileSource:
             }
         try:
             resp = self._get(f"https://www.instagram.com/{urllib.parse.quote(username)}/")
+        except TooManyRedirects:
+            return {
+                "ok": False,
+                "rate_limited": False,
+                "error": "Instagram redirect loop detected — cookies may be expired or invalid.",
+                "fetched_at": now,
+            }
         except requests.RequestException as exc:
             return {
                 "ok": False,
